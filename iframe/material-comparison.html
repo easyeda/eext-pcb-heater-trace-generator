@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-Hans">
+	<head>
+		<title>Material Comparison</title>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<style>
+			:root {
+				color-scheme: light;
+				font-family: "Inter", "Segoe UI", "Microsoft YaHei", sans-serif;
+				background: #f4f6f8;
+				color: #1d2530;
+			}
+
+			* {
+				box-sizing: border-box;
+			}
+
+			body {
+				margin: 0;
+				background: #f4f6f8;
+			}
+
+			.shell {
+				display: flex;
+				flex-direction: column;
+				padding: 14px;
+			}
+
+			.header {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 12px;
+				margin-bottom: 12px;
+			}
+
+			h1 {
+				margin: 0;
+				color: #243044;
+				font-size: 16px;
+				font-weight: 700;
+				letter-spacing: 0;
+			}
+
+			.count {
+				border: 1px solid #cbd6e3;
+				border-radius: 999px;
+				background: #fff;
+				color: #526071;
+				padding: 3px 10px;
+				font-size: 12px;
+				white-space: nowrap;
+			}
+
+			.table-wrap {
+				border: 1px solid #dbe1e8;
+				border-radius: 8px;
+				background: #fff;
+				overflow: auto;
+			}
+
+			table {
+				width: 100%;
+				min-width: 940px;
+				border-collapse: collapse;
+				font-size: 13px;
+				font-variant-numeric: tabular-nums;
+			}
+
+			th,
+			td {
+				border-bottom: 1px solid #edf1f5;
+				padding: 10px 12px;
+				text-align: right;
+				white-space: nowrap;
+			}
+
+			th {
+				position: sticky;
+				top: 0;
+				z-index: 1;
+				background: #f8fafc;
+				color: #667386;
+				font-size: 12px;
+				font-weight: 650;
+			}
+
+			th:first-child,
+			td:first-child {
+				text-align: left;
+			}
+
+			tr.best {
+				background: #eef7f1;
+			}
+
+			tr.best td {
+				border-bottom-color: #c7e5d0;
+				color: #1f6b42;
+				font-weight: 650;
+			}
+
+			button {
+				height: 28px;
+				border: 1px solid #2f73d8;
+				border-radius: 6px;
+				background: #2f73d8;
+				color: #fff;
+				padding: 0 10px;
+				font: inherit;
+				font-size: 12px;
+				font-weight: 650;
+				cursor: pointer;
+			}
+
+			button:hover {
+				border-color: #245eb4;
+				background: #245eb4;
+			}
+
+			.empty {
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				min-height: 260px;
+				color: #667386;
+				font-size: 13px;
+			}
+		</style>
+	</head>
+	<body>
+		<main class="shell">
+			<header class="header">
+				<h1 id="title">方案对比</h1>
+				<span class="count" id="count"></span>
+			</header>
+			<div class="table-wrap" id="tableWrap">
+				<table id="comparisonTable">
+					<thead>
+						<tr id="headerRow"></tr>
+					</thead>
+					<tbody id="bodyRows"></tbody>
+				</table>
+				<div class="empty" id="emptyState" hidden>暂无数据</div>
+			</div>
+		</main>
+		<script>
+			const STORAGE_KEY = 'heater.materialComparisonView';
+			const SELECTION_KEY = 'heater.materialComparisonSelection';
+
+			function cell(text, tagName) {
+				const element = document.createElement(tagName);
+				element.textContent = String(text ?? '--');
+				return element;
+			}
+
+			function parseStoredPayload(value) {
+				if (typeof value === 'string') {
+					try {
+						return JSON.parse(value);
+					}
+					catch {
+						return undefined;
+					}
+				}
+				return value;
+			}
+
+			function render(payloadValue) {
+				const payload = parseStoredPayload(payloadValue);
+				const title = typeof payload?.title === 'string' ? payload.title : '方案对比';
+				const columns = Array.isArray(payload?.columns) ? payload.columns : [];
+				const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+				const actionLabel = typeof payload?.actionLabel === 'string' ? payload.actionLabel : '生成';
+				document.getElementById('title').textContent = title;
+				document.getElementById('count').textContent = `${rows.length} 条`;
+				const headerRow = document.getElementById('headerRow');
+				const bodyRows = document.getElementById('bodyRows');
+				headerRow.innerHTML = '';
+				bodyRows.innerHTML = '';
+				for (const column of columns) {
+					headerRow.append(cell(column, 'th'));
+				}
+				for (const rowData of rows) {
+					const row = document.createElement('tr');
+					row.classList.toggle('best', Boolean(rowData?.selected));
+					const cells = Array.isArray(rowData?.cells) ? rowData.cells : [];
+					for (const value of cells) {
+						row.append(cell(value, 'td'));
+					}
+					const actionCell = document.createElement('td');
+					if (rowData?.generatable) {
+						const action = document.createElement('button');
+						action.type = 'button';
+						action.textContent = actionLabel;
+						action.addEventListener('click', async () => {
+							try {
+								await eda.sys_Storage.setExtensionUserConfig(SELECTION_KEY, {
+									index: rowData.index,
+									at: Date.now(),
+								});
+							}
+							catch {
+								// The panel fallback dialog handles generation if storage is unavailable.
+							}
+						});
+						actionCell.append(action);
+					}
+					else {
+						actionCell.textContent = '--';
+					}
+					row.append(actionCell);
+					bodyRows.append(row);
+				}
+				const empty = document.getElementById('emptyState');
+				const table = document.getElementById('comparisonTable');
+				empty.hidden = rows.length > 0;
+				table.hidden = rows.length === 0;
+			}
+
+			(async () => {
+				try {
+					render(await eda.sys_Storage.getExtensionUserConfig(STORAGE_KEY));
+				}
+				catch {
+					render(undefined);
+				}
+			})();
+		</script>
+	</body>
+</html>

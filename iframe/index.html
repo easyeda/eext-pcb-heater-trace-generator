@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-Hans">
+	<head>
+		<title>Heater Trace Generator</title>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<link rel="stylesheet" href="./style.css" />
+	</head>
+	<body>
+		<main class="app-shell">
+			<header class="app-header" hidden>
+				<div>
+					<h1 data-i18n="heater.title"></h1>
+					<p data-i18n="heater.subtitle"></p>
+				</div>
+				<span class="status-pill" id="statusPill"></span>
+			</header>
+
+			<section class="section setup-section">
+				<div class="section-title">
+					<h2 data-i18n="heater.section.startMode"></h2>
+				</div>
+				<div class="setup-entry-grid mode-cards">
+					<label class="mode-card setup-entry">
+						<input name="setupMode" type="radio" value="auto" checked />
+						<span class="mode-title" data-i18n="heater.startMode.autoTitle"></span>
+						<span class="mode-subtitle" id="autoBoardSummary" data-i18n="heater.autoBoard.summaryIdle"></span>
+					</label>
+					<label class="mode-card setup-entry">
+						<input name="setupMode" type="radio" value="existing" />
+						<span class="mode-title" data-i18n="heater.startMode.existingTitle"></span>
+						<span class="mode-subtitle" data-i18n="heater.startMode.existingSummary"></span>
+					</label>
+				</div>
+				<div class="setup-options-grid">
+					<div class="shape-block setup-shape-block">
+						<div class="shape-label" data-i18n="heater.field.traceShapeMode"></div>
+						<div class="shape-cards" aria-label="Trace shape">
+							<label class="mode-card shape-card">
+								<input name="traceShapeMode" type="radio" value="gridExpansion" />
+								<span class="mode-icon" aria-hidden="true">
+									<svg class="trace-shape-icon grid-expansion-shape-icon" viewBox="0 0 64 60" focusable="false">
+										<g fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+											<circle cx="10" cy="20" r="4" />
+											<circle cx="10" cy="40" r="4" />
+											<path d="M14 20H16V8H24V26H32V8H40V26H48V8H56V52" />
+											<path d="M14 40H16V52H24V34H32V52H40V34H48V52H56" />
+										</g>
+									</svg>
+								</span>
+								<span class="mode-title" data-i18n="heater.shape.gridExpansion"></span>
+								<span class="mode-subtitle" data-i18n="heater.shape.gridExpansionHint"></span>
+							</label>
+							<label class="mode-card shape-card">
+								<input name="traceShapeMode" type="radio" value="serpentine" />
+								<span class="mode-icon" aria-hidden="true">
+									<svg class="trace-shape-icon serpentine-shape-icon" viewBox="0 0 64 60" focusable="false">
+										<g fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+											<circle cx="10" cy="17" r="4" />
+											<circle cx="10" cy="43" r="4" />
+											<path d="M14 17H18V8H52V17H24V26H52V35H24V44H52V53H18V43H14" />
+										</g>
+									</svg>
+								</span>
+								<span class="mode-title" data-i18n="heater.shape.serpentine"></span>
+								<span class="mode-subtitle" data-i18n="heater.shape.serpentineHint"></span>
+							</label>
+							<label class="mode-card shape-card">
+								<input name="traceShapeMode" type="radio" value="circular" />
+								<span class="mode-icon" aria-hidden="true">
+									<svg class="trace-shape-icon circular-shape-icon" viewBox="0 0 64 60" focusable="false">
+										<g fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+											<circle cx="10" cy="18" r="3.5" />
+											<circle cx="10" cy="42" r="3.5" />
+											<path d="M13.5 18 C20 2 48 2 54 18 V21 C54 22.8 52.8 24 50 24 H44 C40 12 24 12 20 24 H38 C40 24 40 36 38 36 H20 C24 48 40 48 44 36 H50 C52.8 36 54 37.2 54 39 V42 C50 58 20 58 13.5 42" />
+										</g>
+									</svg>
+								</span>
+								<span class="mode-title" data-i18n="heater.shape.circular"></span>
+								<span class="mode-subtitle" data-i18n="heater.shape.circularHint"></span>
+							</label>
+						</div>
+					</div>
+					<div class="grid-expansion-calc-block" hidden>
+						<div class="section-title compact">
+							<h2 data-i18n="heater.section.gridCalc"></h2>
+							<div class="segmented">
+								<label>
+									<input name="gridCalcMode" type="radio" value="fixSpacing" checked />
+									<span data-i18n="heater.mode.fixSpacing"></span>
+								</label>
+								<label>
+									<input name="gridCalcMode" type="radio" value="fixWidth" />
+									<span data-i18n="heater.mode.fixWidth"></span>
+								</label>
+							</div>
+						</div>
+						<div class="grid two">
+							<label class="field line-width-field">
+								<span data-i18n="heater.field.lineWidth"></span>
+								<input id="lineWidthMm" type="number" step="0.01" min="0" />
+							</label>
+							<label class="field">
+								<span data-i18n="heater.field.manualSpacing"></span>
+								<input id="manualSpacingMm" type="number" step="0.01" min="0" />
+							</label>
+						</div>
+					</div>
+					<div class="setup-pad-row">
+						<label class="field setup-terminal-side">
+							<span data-i18n="heater.field.terminalSide"></span>
+							<select id="terminalSide">
+								<option value="left" data-i18n="heater.terminalSide.left" selected></option>
+								<option value="right" data-i18n="heater.terminalSide.right"></option>
+								<option value="top" data-i18n="heater.terminalSide.top"></option>
+								<option value="bottom" data-i18n="heater.terminalSide.bottom"></option>
+								<option value="diagonal" data-i18n="heater.terminalSide.diagonal"></option>
+								<option value="sameSide" data-i18n="heater.terminalSide.sameSide"></option>
+							</select>
+						</label>
+						<label class="field setup-pad-diameter">
+							<span data-i18n="heater.field.padDiameter"></span>
+							<input id="autoPadDiameterMm" type="number" step="0.1" min="0" />
+						</label>
+					</div>
+				</div>
+			</section>
+
+			<section class="section main-params-section">
+				<div class="section-title">
+					<h2 data-i18n="heater.section.mainParams"></h2>
+				</div>
+				<div class="main-params-grid">
+					<label class="field material-field">
+						<span data-i18n="heater.field.materialPreset"></span>
+						<select id="materialPreset" disabled></select>
+					</label>
+					<label class="auto-material-toggle">
+						<input id="autoMaterialRecommend" type="checkbox" />
+						<span class="toggle-track" aria-hidden="true"></span>
+						<span class="toggle-copy" data-i18n="heater.material.autoRecommend"></span>
+					</label>
+					<label class="field">
+						<span data-i18n="heater.field.boardWidth"></span>
+						<input id="boardWidthMm" type="number" step="0.1" min="0" />
+					</label>
+					<label class="field">
+						<span data-i18n="heater.field.boardHeight"></span>
+						<input id="boardHeightMm" type="number" step="0.1" min="0" />
+					</label>
+					<label class="field circle-radius-field" hidden>
+						<span data-i18n="heater.field.circleRadius"></span>
+						<input id="circleRadiusMm" type="number" step="0.1" min="0" />
+					</label>
+					<label class="field">
+						<span data-i18n="heater.field.voltage"></span>
+						<input id="voltageV" type="number" step="0.1" min="0" />
+					</label>
+					<label class="field">
+						<span data-i18n="heater.field.targetPower"></span>
+						<input id="targetPowerW" type="number" step="0.1" min="0" />
+					</label>
+				</div>
+				<select id="lineWidthMode" hidden>
+					<option value="auto" data-i18n="heater.mode.auto"></option>
+					<option value="fixed" data-i18n="heater.mode.fixed"></option>
+				</select>
+			</section>
+
+			<section class="section results-section">
+				<div class="section-title">
+					<h2 data-i18n="heater.section.results"></h2>
+					<div class="title-actions">
+						<button class="secondary small" id="compareMaterials" type="button" data-i18n="heater.action.compareMaterials"></button>
+						<button class="primary small" id="calculateResult" type="button" data-i18n="heater.action.calculate" hidden></button>
+					</div>
+				</div>
+				<div class="hero-metrics">
+					<div>
+						<span data-i18n="heater.result.targetResistance"></span>
+						<strong id="resultTargetResistance">--</strong>
+					</div>
+					<div>
+						<span data-i18n="heater.result.resistance"></span>
+						<strong id="resultResistance">--</strong>
+					</div>
+					<div>
+						<span data-i18n="heater.result.actualWidth"></span>
+						<strong id="resultActualWidth">--</strong>
+					</div>
+					<div>
+						<span data-i18n="heater.result.power"></span>
+						<strong id="resultPower">--</strong>
+					</div>
+					<div>
+						<span data-i18n="heater.result.error"></span>
+						<strong id="resultPowerError">--</strong>
+					</div>
+					<div>
+						<span data-i18n="heater.result.material"></span>
+						<strong id="resultMaterial">--</strong>
+					</div>
+				</div>
+				<div class="metrics-grid" hidden>
+					<span data-i18n="heater.result.routeMode"></span><strong id="resultRouteMode">--</strong>
+					<span data-i18n="heater.result.materialThickness"></span><strong id="resultMaterialThickness">--</strong>
+					<span data-i18n="heater.result.materialResistivity"></span><strong id="resultMaterialResistivity">--</strong>
+					<span data-i18n="heater.result.spacing"></span><strong id="resultSpacing">--</strong>
+					<span data-i18n="heater.result.theoreticalLength"></span><strong id="resultTheoreticalLength">--</strong>
+					<span data-i18n="heater.result.centerSpacing"></span><strong id="resultCenterSpacing">--</strong>
+					<span data-i18n="heater.result.branchResistances"></span><strong id="resultBranchResistances">--</strong>
+					<span data-i18n="heater.result.orientation"></span><strong id="resultOrientation">--</strong>
+					<span data-i18n="heater.result.length"></span><strong id="resultLength">--</strong>
+					<span data-i18n="heater.result.current"></span><strong id="resultCurrent">--</strong>
+					<span data-i18n="heater.result.rows"></span><strong id="resultRows">--</strong>
+					<span data-i18n="heater.result.fill"></span><strong id="resultFill">--</strong>
+					<span data-i18n="heater.result.temperature"></span><strong id="resultTemperature">--</strong>
+				</div>
+				<div class="issues" id="issues"></div>
+			</section>
+
+			<section class="section" hidden>
+				<details>
+					<summary data-i18n="heater.section.advanced"></summary>
+					<div class="advanced-stack">
+						<div class="subsection">
+							<div class="section-title compact">
+								<h2 data-i18n="heater.section.area"></h2>
+								<button class="ghost small" id="pickAreaA" type="button" data-i18n="heater.pick.areaA"></button>
+								<button class="ghost small" id="pickAreaB" type="button" data-i18n="heater.pick.areaB"></button>
+							</div>
+							<div class="grid two">
+								<label class="field">
+									<span data-i18n="heater.field.x1"></span>
+									<input id="areaX1" type="number" step="0.01" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.y1"></span>
+									<input id="areaY1" type="number" step="0.01" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.x2"></span>
+									<input id="areaX2" type="number" step="0.01" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.y2"></span>
+									<input id="areaY2" type="number" step="0.01" />
+								</label>
+							</div>
+						</div>
+
+						<div class="subsection">
+							<div class="section-title compact">
+								<h2 data-i18n="heater.section.points"></h2>
+								<button class="ghost small" id="pickStart" type="button" data-i18n="heater.pick.start"></button>
+								<button class="ghost small" id="pickEnd" type="button" data-i18n="heater.pick.end"></button>
+							</div>
+							<div class="grid two">
+								<label class="field">
+									<span data-i18n="heater.field.startX"></span>
+									<input id="startX" type="number" step="0.01" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.startY"></span>
+									<input id="startY" type="number" step="0.01" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.endX"></span>
+									<input id="endX" type="number" step="0.01" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.endY"></span>
+									<input id="endY" type="number" step="0.01" />
+								</label>
+							</div>
+						</div>
+
+						<div class="subsection">
+							<div class="section-title compact">
+								<h2 data-i18n="heater.section.process"></h2>
+								<div class="segmented spacing-mode-control">
+									<label>
+										<input name="spacingMode" type="radio" value="auto" />
+										<span data-i18n="heater.mode.auto"></span>
+									</label>
+									<label>
+										<input name="spacingMode" type="radio" value="manual" />
+										<span data-i18n="heater.mode.manual"></span>
+									</label>
+								</div>
+							</div>
+							<div class="grid two">
+								<label class="field">
+									<span data-i18n="heater.field.minSpacing"></span>
+									<input id="minSpacingMm" type="number" step="0.01" min="0" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.margin"></span>
+									<input id="marginMm" type="number" step="0.01" min="0" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.cornerStyle"></span>
+									<select id="cornerStyle">
+										<option value="right-angle" data-i18n="heater.corner.right"></option>
+										<option value="chamfer-45" data-i18n="heater.corner.chamfer"></option>
+										<option value="arc" data-i18n="heater.corner.arc"></option>
+									</select>
+								</label>
+								<label class="toggle-row">
+									<input id="doubleLayer" type="checkbox" />
+									<span data-i18n="heater.field.doubleLayer"></span>
+								</label>
+							</div>
+						</div>
+
+						<div class="subsection">
+							<div class="section-title compact">
+								<h2 data-i18n="heater.section.material"></h2>
+							</div>
+							<div class="grid two">
+								<label class="field">
+									<span data-i18n="heater.field.thickness"></span>
+									<input id="materialThicknessMm" type="number" step="0.0001" min="0" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.resistivity"></span>
+									<input id="materialResistivity" type="number" step="0.0001" min="0" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.groupCount"></span>
+									<input id="groupCount" type="number" step="1" min="1" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.ambient"></span>
+									<input id="ambientTemperatureC" type="number" step="0.1" />
+								</label>
+								<label class="field">
+									<span data-i18n="heater.field.cooling"></span>
+									<select id="coolingScene">
+										<option value="sealed" data-i18n="heater.cooling.sealed"></option>
+										<option value="natural" data-i18n="heater.cooling.natural"></option>
+										<option value="forced-air" data-i18n="heater.cooling.forcedAir"></option>
+									</select>
+								</label>
+							</div>
+						</div>
+					</div>
+				</details>
+			</section>
+
+			<dialog class="comparison-dialog" id="materialComparisonDialog">
+				<div class="dialog-header">
+					<h2 data-i18n="heater.compare.title"></h2>
+					<button class="ghost small" id="closeMaterialComparison" type="button" data-i18n="heater.close"></button>
+				</div>
+				<div class="comparison-table-wrap">
+					<table class="comparison-table">
+						<thead>
+							<tr>
+								<th data-i18n="heater.compare.material"></th>
+								<th data-i18n="heater.compare.routeMode"></th>
+								<th data-i18n="heater.compare.lineWidth"></th>
+								<th data-i18n="heater.compare.resistance"></th>
+								<th data-i18n="heater.compare.error"></th>
+								<th data-i18n="heater.compare.coverage"></th>
+								<th data-i18n="heater.compare.power"></th>
+								<th data-i18n="heater.compare.status"></th>
+								<th data-i18n="heater.compare.action"></th>
+							</tr>
+						</thead>
+						<tbody id="materialComparisonBody"></tbody>
+					</table>
+				</div>
+			</dialog>
+
+			<footer class="actions">
+				<button class="secondary danger" id="clearGenerated" type="button" data-i18n="heater.action.clearGenerated"></button>
+				<button class="primary strong" id="generateRoute" type="button" data-i18n="heater.action.generate"></button>
+			</footer>
+		</main>
+		<script src="./panel.js"></script>
+	</body>
+</html>
