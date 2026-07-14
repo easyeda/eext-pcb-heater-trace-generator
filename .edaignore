@@ -4,7 +4,6 @@
 /.edaignore
 /build/
 /backup/
-/CHANGELOG.md
 /config/
 /coverage/
 /docs/
