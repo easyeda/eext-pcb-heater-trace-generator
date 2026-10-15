@@ -28,3 +28,9 @@ debug.log
 /dist/panel.js
 /dist/*.tsbuildinfo
 /images/logo.previous.png
+/tests/
+/.test-*
+/.live-*
+/.check-*
+/.api-*
+/.eslint-*

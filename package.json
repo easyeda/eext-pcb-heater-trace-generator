@@ -9,6 +9,7 @@
 		"node": ">=20.17.0"
 	},
 	"scripts": {
+		"test": "node tests/run.cjs",
 		"compile": "rimraf ./dist/ && ts-node ./config/esbuild.prod.ts",
 		"lint": "eslint",
 		"fix": "eslint --fix",

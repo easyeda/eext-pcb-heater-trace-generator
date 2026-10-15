@@ -2,7 +2,10 @@
 
 用于 [嘉立创EDA](https://pro.lceda.cn/) 的 PCB 扩展。根据发热区域、供电电压、目标功率、材料和工艺参数，计算并生成可编辑的 PCB 电热膜/发热片线路。
 
+
 ![alt text](images/image.png)
+
+**计算值及线路仅供参考**
 
 ## 功能
 
@@ -37,37 +40,3 @@
 - 计算出的线距不能低于最小工艺线距，区域也必须能容纳线宽、边距和线路。
 
 结果中的功率、电阻和温度为设计估算。生成后仍应结合实际材料批次、加工能力、绝缘结构、散热条件、载流能力及安全规范完成复核和测试；本扩展不替代热仿真或产品安全验证。
-
-## 开发与构建
-
-前置条件：Node.js 20.17 或更高版本。
-
-```shell
-npm install
-npm run build
-```
-
-构建会编译 TypeScript、将面板资源打包进扩展，并生成：
-
-```text
-build/dist/pcb-heater-trace-generator_v<extension.json 中的 version>.eext
-```
-
-常用开发命令：
-
-```shell
-npm run compile
-npm run lint
-npm run fix
-```
-
-## 项目结构
-
-- `src/`：走线几何、电气与热估算、参数校验和 PCB API 适配层。
-- `iframe/`：扩展面板的页面、样式和交互逻辑。
-- `locales/`：简体中文和英文界面文案。
-- `build/packaged.ts`：`.eext` 打包脚本。
-
-## 许可证
-
-[Apache-2.0](LICENSE)

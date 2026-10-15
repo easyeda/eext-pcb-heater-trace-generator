@@ -21,7 +21,9 @@ import type {
 import { planAutoBoardSetup } from '../src/autoBoard';
 import { DEFAULT_PARAMS, MATERIALS } from '../src/defaults';
 import { calculateElectrical, calculateThermal, resistanceFromGeometry, resistanceFromPower } from '../src/electrical';
+import { fitExistingPadPower } from '../src/existingPadPower';
 import { areaShapeFromRing, evaluateTraceShapeMode, generateHeaterRoute, prepareHeaterRouteParams, rectToAreaShape } from '../src/geometry';
+import { assertSerpentinePadClearance } from '../src/padClearance';
 import {
 	confirmDialog,
 	createAutoBoardSetup,
@@ -32,6 +34,7 @@ import {
 	getMousePositionMm,
 	getStoredIds,
 	getStoredParams,
+	readBoardPlacement,
 	readSelectedHeatingSetup,
 	removePrimitives,
 	removeTrackPrimitivesByNet,
@@ -40,6 +43,8 @@ import {
 	showInfo,
 	showToast,
 } from '../src/pcb';
+import { assertGridPlacementInvariants, assertNtcClearance } from '../src/placement';
+import { assertRouteClearance } from '../src/routeClearance';
 import { formatNumber, round } from '../src/units';
 import { hasBlockingIssue, validateParams } from '../src/validator';
 
@@ -85,7 +90,7 @@ const MATERIAL_CLOSE_RESISTANCE_EPSILON = 0.005;
 const CIRCULAR_SINGLE_LINE_WIDTHS_MM = [1, 1.5, 2, 2.5, 3, 4, 5, 6];
 const _PARALLEL_FALLBACK_SINGLE_COVERAGE_GATE = 0.7;
 const RESULT_CACHE_LIMIT = 16;
-const AUTO_RECOMMENDED_MATERIAL_PRESET: MaterialPreset = 'sus304-0.03';
+const AUTO_RECOMMENDED_MATERIAL_PRESET: MaterialPreset = 'sus304';
 const RESISTANCE_PRIORITY_LINE_WIDTHS_MM = [1, 1.5, 2, 2.5, 3];
 const AUTO_LINE_WIDTH_BINARY_SEARCH_STEPS = 8;
 const AUTO_LINE_WIDTH_MIN_INTERVAL_MM = 0.01;
@@ -522,7 +527,6 @@ function populateMaterialOptions(): void {
 	const materialSelect = select('materialPreset');
 	materialSelect.innerHTML = '';
 	const materials = Object.values(MATERIALS)
-		.filter(material => material.preset !== 'custom')
 		.sort((first, second) => second.resistivity - first.resistivity);
 	for (const material of materials) {
 		const option = document.createElement('option');
@@ -540,7 +544,9 @@ function mergeStoredParams(stored: HeaterRouteParams | undefined): HeaterRoutePa
 		...DEFAULT_PARAMS.area,
 		...stored.area,
 	};
-	const materialPreset = stored.materialPreset in MATERIALS ? stored.materialPreset : DEFAULT_PARAMS.materialPreset;
+	// Earlier versions stored thickness as part of the material identifier.
+	const storedMaterialPreset = String(stored.materialPreset).replace(/-0\.(03|05|08)$/, '') as MaterialPreset;
+	const materialPreset = storedMaterialPreset in MATERIALS ? storedMaterialPreset : DEFAULT_PARAMS.materialPreset;
 	return {
 		...DEFAULT_PARAMS,
 		...stored,
@@ -549,8 +555,8 @@ function mergeStoredParams(stored: HeaterRouteParams | undefined): HeaterRoutePa
 		optimizationMode: 'resistance',
 		traceShapeMode: TRACE_SHAPE_MODES.includes(stored.traceShapeMode) ? stored.traceShapeMode : DEFAULT_PARAMS.traceShapeMode,
 		materialPreset,
-		materialThicknessMm: materialPreset === stored.materialPreset ? stored.materialThicknessMm : DEFAULT_PARAMS.materialThicknessMm,
-		materialResistivity: materialPreset === stored.materialPreset ? stored.materialResistivity : DEFAULT_PARAMS.materialResistivity,
+		materialThicknessMm: storedMaterialPreset in MATERIALS ? stored.materialThicknessMm : DEFAULT_PARAMS.materialThicknessMm,
+		materialResistivity: storedMaterialPreset in MATERIALS ? stored.materialResistivity : DEFAULT_PARAMS.materialResistivity,
 		area,
 		areaShape: stored.areaShape ?? rectToAreaShape(area, 'manual'),
 		startPoint: {
@@ -599,6 +605,8 @@ function applyParamsToForm(params: HeaterRouteParams): void {
 	setNumber('circleRadiusMm', Math.max(Math.abs(params.area.x2 - params.area.x1), Math.abs(params.area.y2 - params.area.y1)));
 	setNumber('autoPadDiameterMm', params.startPad?.diameterMm ?? params.endPad?.diameterMm ?? autoBoardPadDiameterMm(params.lineWidthMm));
 	setNumber('startX', params.startPoint.x);
+	input('customPadPositions').checked = params.customPadPositions ?? false;
+	input('ntcEnabled').checked = params.useNtcKeepouts ?? false;
 	setNumber('startY', params.startPoint.y);
 	setNumber('endX', params.endPoint.x);
 	setNumber('endY', params.endPoint.y);
@@ -677,6 +685,9 @@ function collectParams(): HeaterRouteParams {
 		...currentParams,
 		area,
 		areaShape: shape,
+		customPadPositions: setupModeValue() === 'existing' && input('customPadPositions').checked,
+		useNtcKeepouts: setupModeValue() === 'existing' && input('ntcEnabled').checked,
+		ntcKeepouts: setupModeValue() === 'existing' && input('ntcEnabled').checked ? currentParams.ntcKeepouts : undefined,
 		startPoint,
 		endPoint,
 		startPad: collectedPadAnchor(currentParams.startPad, startPoint, 'start', shape.source),
@@ -693,7 +704,7 @@ function collectParams(): HeaterRouteParams {
 		targetPowerW: numberValue('targetPowerW', DEFAULT_PARAMS.targetPowerW),
 		productType: DEFAULT_PARAMS.productType,
 		materialPreset,
-		materialThicknessMm: autoMaterialRecommendation ? (MATERIALS[materialPreset]?.thicknessMm ?? DEFAULT_PARAMS.materialThicknessMm) : numberValue('materialThicknessMm', DEFAULT_PARAMS.materialThicknessMm),
+		materialThicknessMm: numberValue('materialThicknessMm', DEFAULT_PARAMS.materialThicknessMm),
 		materialResistivity: autoMaterialRecommendation ? (MATERIALS[materialPreset]?.resistivity ?? DEFAULT_PARAMS.materialResistivity) : numberValue('materialResistivity', DEFAULT_PARAMS.materialResistivity),
 		groupCount: Math.max(1, Math.round(numberValue('groupCount', DEFAULT_PARAMS.groupCount))),
 		doubleLayer: input('doubleLayer').checked,
@@ -1518,7 +1529,7 @@ function recommendedParallelMaterialForLengths(
 		const useCurrentMaterialValues = useSelectedMaterial && materialDefinition.preset === params.materialPreset;
 		const material: MaterialDefinition = {
 			...materialDefinition,
-			thicknessMm: useCurrentMaterialValues ? params.materialThicknessMm : materialDefinition.thicknessMm,
+			thicknessMm: params.materialThicknessMm,
 			resistivity: useCurrentMaterialValues ? params.materialResistivity : materialDefinition.resistivity,
 		};
 		const branchResistancesOhm = branchLengthsMm.map(lengthMm =>
@@ -2179,13 +2190,13 @@ function materialPreferenceRank(material: MaterialDefinition, lineWidthMm: numbe
 	if (lineWidthMm <= 1) {
 		return 0;
 	}
-	if (material.preset.startsWith('sus304-')) {
+	if (material.preset === 'sus304') {
 		return 3;
 	}
-	if (material.preset.startsWith('fecral-')) {
+	if (material.preset === 'fecral') {
 		return 2;
 	}
-	if (material.preset.startsWith('brass-')) {
+	if (material.preset === 'brass') {
 		return 1;
 	}
 	return 0;
@@ -2354,7 +2365,7 @@ function temporaryParallelRecommendation(
 	laneSpacingMm: number,
 ): ParallelMaterialRecommendation {
 	return {
-		material: MATERIALS[params.materialPreset] ?? MATERIALS.custom,
+		material: autoBoardMaterial(params),
 		lineWidthMm,
 		laneSpacingMm,
 		virtualLineWidthMm: lineWidthMm,
@@ -3184,8 +3195,12 @@ function updateSetupModeControls(): void {
 	if (gridExpansionMode && (select('terminalSide').value === 'diagonal' || select('terminalSide').value === 'sameSide')) {
 		select('terminalSide').value = 'bottom';
 	}
-	select('terminalSide').disabled = busy;
-	input('autoPadDiameterMm').disabled = busy;
+	const customPads = existingMode && input('customPadPositions').checked;
+	document.querySelector<HTMLElement>('.placement-section')!.hidden = !existingMode;
+	input('customPadPositions').disabled = busy || !existingMode;
+	input('ntcEnabled').disabled = busy || !existingMode;
+	select('terminalSide').disabled = busy || customPads;
+	input('autoPadDiameterMm').disabled = busy || customPads;
 	input('autoMaterialRecommend').closest<HTMLElement>('.auto-material-toggle')?.toggleAttribute('hidden', gridExpansionMode);
 	for (const value of ['diagonal', 'sameSide']) {
 		const option = select('terminalSide').querySelector<HTMLOptionElement>(`option[value="${value}"]`);
@@ -3223,7 +3238,7 @@ function updateMaterialReadonly(): void {
 	const preset = select('materialPreset').value as MaterialPreset;
 	const material = MATERIALS[preset];
 	const readonly = isAutoMaterialRecommendationSelected() || (material?.readonly ?? false);
-	input('materialThicknessMm').readOnly = readonly;
+	input('materialThicknessMm').readOnly = false;
 	input('materialResistivity').readOnly = readonly;
 }
 
@@ -3234,7 +3249,6 @@ function applyMaterialPreset(): void {
 		updateMaterialReadonly();
 		return;
 	}
-	setNumber('materialThicknessMm', material.thicknessMm);
 	setNumber('materialResistivity', material.resistivity);
 	updateMaterialReadonly();
 }
@@ -3297,11 +3311,12 @@ function handleParameterInputChange(element: Element): void {
 	}
 	if (
 		['materialPreset', 'autoMaterialRecommend', 'voltageV', 'targetPowerW', 'terminalSide', 'autoPadDiameterMm', 'boardWidthMm', 'boardHeightMm', 'circleRadiusMm'].includes(element.id)
+		|| ['customPadPositions', 'ntcEnabled'].includes(element.id)
 		|| ['setupMode', 'traceShapeMode'].includes(element.getAttribute('name') ?? '')
 	) {
 		markAutoBoardSummaryStale();
 	}
-	if (element.getAttribute('name') === 'setupMode') {
+	if (element.getAttribute('name') === 'setupMode' || ['customPadPositions', 'ntcEnabled'].includes(element.id)) {
 		void handleSetupModeChange();
 	}
 	updateSpacingMode();
@@ -3400,14 +3415,14 @@ function _singleLineSatisfiesResistancePriority(calculation: CalculationResult):
 }
 
 function resistanceCandidateRouteParams(params: HeaterRouteParams, lineWidthMm: number): HeaterRouteParams {
-	const candidateParams = {
+	const candidateParams: HeaterRouteParams = {
 		...params,
 		lineWidthMode: 'fixed',
 		lineWidthMm,
 		spacingMode: 'auto',
 		optimizationMode: 'resistance',
 	};
-	if (candidateParams.traceShapeMode !== 'circular') {
+	if (candidateParams.customPadPositions || candidateParams.traceShapeMode !== 'circular') {
 		return candidateParams;
 	}
 	const bounds = candidateParams.areaShape?.bounds ?? rectToAreaShape(candidateParams.area).bounds;
@@ -3444,23 +3459,23 @@ function resistanceCandidateRouteParams(params: HeaterRouteParams, lineWidthMm: 
 }
 
 function materialParams(params: HeaterRouteParams, material: MaterialDefinition): HeaterRouteParams {
-	const useCurrentMaterialValues = material.preset === params.materialPreset && material.preset === 'custom';
+	const useCurrentMaterialValues = material.preset === params.materialPreset;
 	return {
 		...params,
 		materialPreset: material.preset,
-		materialThicknessMm: useCurrentMaterialValues ? params.materialThicknessMm : material.thicknessMm,
+		materialThicknessMm: params.materialThicknessMm,
 		materialResistivity: useCurrentMaterialValues ? params.materialResistivity : material.resistivity,
 	};
 }
 
 function materialCandidatePreferenceRank(material: MaterialDefinition): number {
-	if (material.preset.startsWith('sus304-')) {
+	if (material.preset === 'sus304') {
 		return 4;
 	}
-	if (material.preset.startsWith('fecral-')) {
+	if (material.preset === 'fecral') {
 		return 3;
 	}
-	if (material.preset.startsWith('brass-')) {
+	if (material.preset === 'brass') {
 		return 2;
 	}
 	return 1;
@@ -3472,9 +3487,13 @@ function materialUnitResistanceRank(material: MaterialDefinition): number {
 
 function materialCandidates(params: HeaterRouteParams, autoRecommend: boolean): MaterialDefinition[] {
 	if (!autoRecommend) {
-		return [MATERIALS[params.materialPreset] ?? MATERIALS.custom];
+		return [{
+			...(MATERIALS[params.materialPreset] ?? MATERIALS.custom),
+			thicknessMm: params.materialThicknessMm,
+			resistivity: params.materialResistivity,
+		}];
 	}
-	const priorityPresets: MaterialPreset[] = ['sus304-0.03', 'sus304-0.05', 'fecral-0.03', 'brass-0.03'];
+	const priorityPresets: MaterialPreset[] = ['sus304', 'fecral', 'constantan', 'brass'];
 	const priorityMaterials = priorityPresets
 		.map(preset => MATERIALS[preset])
 		.filter((material): material is MaterialDefinition => Boolean(material) && material.recommendedProducts.includes(params.productType));
@@ -3485,17 +3504,20 @@ function materialCandidates(params: HeaterRouteParams, autoRecommend: boolean): 
 		.sort((first, second) =>
 			materialCandidatePreferenceRank(second) - materialCandidatePreferenceRank(first)
 			|| materialUnitResistanceRank(second) - materialUnitResistanceRank(first));
-	return [...priorityMaterials, ...otherMaterials];
+	return [...priorityMaterials, ...otherMaterials].map(material => ({
+		...material,
+		thicknessMm: params.materialThicknessMm,
+	}));
 }
 
 function materialFamilyRank(material: MaterialDefinition): number {
-	if (material.preset.startsWith('sus304-')) {
+	if (material.preset === 'sus304') {
 		return 1;
 	}
-	if (material.preset.startsWith('fecral-')) {
+	if (material.preset === 'fecral') {
 		return 2;
 	}
-	if (material.preset.startsWith('brass-')) {
+	if (material.preset === 'brass') {
 		return 3;
 	}
 	return 4;
@@ -4316,6 +4338,16 @@ function solveLineWidthForResistanceCandidate(
 	const startedAt = performance.now();
 	const range = productLineWidthRange(params);
 	const targetResistanceOhm = resistanceFromPower(params.voltageV, params.targetPowerW);
+	if (params.customPadPositions && params.traceShapeMode !== 'gridExpansion') {
+		const candidateParams = materialParams(params, material);
+		const initialWidth = prioritizedLineWidthCandidates(params, material)[0] ?? range.min;
+		const fit = fitExistingPadPower(candidateParams, range.min, range.max, initialWidth);
+		if (fit) {
+			const calculation = calculateSingleLineResultFromRoute(fit.params, baseIssues, fit.route);
+			return materialCandidateFromCalculation(material, calculation, fit.params.lineWidthMm);
+		}
+		return failedMaterialCandidate(material, initialWidth, new Error('heater.error.noSpacingSolution'));
+	}
 	const evaluations = new Map<number, LineWidthEvaluation>();
 	let best: LineWidthEvaluation | undefined;
 	const evaluate = (lineWidthMm: number): LineWidthEvaluation => {
@@ -4592,7 +4624,7 @@ function calculationFromParallelResult(
 	if (!route) {
 		throw new Error('heater.error.noSpacingSolution');
 	}
-	const electrical = calculateElectrical(params, route);
+	const electrical = calculateElectrical(params, route, params.ambientTemperatureC);
 	const thermal = calculateThermal(params, route, parallel.totalPowerW);
 	const issues = [...baseIssues];
 	for (const warningKey of parallel.output.warnings) {
@@ -4629,13 +4661,13 @@ function preferredMaterialTieRank(candidate: MaterialComparisonCandidate): numbe
 	if (candidate.lineWidthMm <= 1) {
 		return 0;
 	}
-	if (candidate.material.preset.startsWith('sus304-')) {
+	if (candidate.material.preset === 'sus304') {
 		return 3;
 	}
-	if (candidate.material.preset.startsWith('fecral-')) {
+	if (candidate.material.preset === 'fecral') {
 		return 2;
 	}
-	if (candidate.material.preset.startsWith('brass-')) {
+	if (candidate.material.preset === 'brass') {
 		return 1;
 	}
 	return 0;
@@ -4950,7 +4982,7 @@ function addPromisingParallelCandidates(
 	candidates: MaterialComparisonCandidate[],
 	exhaustiveByMaterial = false,
 ): void {
-	if (params.traceShapeMode === 'circular') {
+	if (params.ntcKeepouts?.length || params.useNtcKeepouts || params.customPadPositions || params.traceShapeMode === 'circular') {
 		return;
 	}
 	const ranked = exhaustiveByMaterial
@@ -5014,7 +5046,7 @@ function compareMaterialCandidates(
 		evaluateRemainingStandardWidths,
 		refineWithBinarySearch,
 	});
-	if (virtualRoutes) {
+	if (virtualRoutes || params.customPadPositions) {
 		const solvedCandidates = solveLineWidthMaterialCandidate(params, baseIssues, material, virtualRoutes);
 		if (solvedCandidates.some(candidate => candidate.calculation)) {
 			const best = chooseBestMaterialCandidate(solvedCandidates);
@@ -5085,7 +5117,7 @@ function calculateResistancePriorityMaterialResult(
 	const startedAt = performance.now();
 	const candidates: MaterialComparisonCandidate[] = [];
 	const materials = materialCandidates(params, autoRecommend);
-	const useSerpentineVirtualRoutes = params.traceShapeMode === 'serpentine';
+	const useSerpentineVirtualRoutes = params.traceShapeMode === 'serpentine' && !params.ntcKeepouts?.length && !params.useNtcKeepouts && !params.customPadPositions;
 	profileLog('calculation:start', {
 		autoRecommend,
 		setupMode: setupModeValue(),
@@ -5333,7 +5365,7 @@ async function refreshCalculation(): Promise<CalculationResult | undefined> {
 				}
 				const selectedMaterial = MATERIALS[calculation.params.materialPreset] ?? MATERIALS.custom;
 				if (autoRecommendMaterial) {
-					setNumber('materialThicknessMm', selectedMaterial.thicknessMm);
+					setNumber('materialThicknessMm', calculation.params.materialThicknessMm);
 					setNumber('materialResistivity', selectedMaterial.resistivity);
 				}
 				if (params.traceShapeMode === 'gridExpansion') {
@@ -5470,7 +5502,11 @@ async function bestEffortSdkCleanup(action: () => Promise<void>): Promise<void> 
 
 async function clearGenerated(showMessage: boolean): Promise<void> {
 	const startedAt = performance.now();
-	const ids = generatedIds.length > 0 ? generatedIds : getStoredIds('generated');
+	const existingIds = new Set([
+		...[currentParams.startPad, currentParams.endPad].filter(pad => pad?.isExisting).map(pad => pad!.primitiveId),
+		...(currentParams.ntcKeepouts ?? []).map(region => region.primitiveId),
+	]);
+	const ids = (generatedIds.length > 0 ? generatedIds : getStoredIds('generated')).filter(id => !existingIds.has(id));
 	profileLog('clearGenerated:start', { ids: ids.length, showMessage });
 	await bestEffortSdkCleanup(async () => {
 		await removePrimitives(ids);
@@ -5489,6 +5525,7 @@ async function loadBoardAndPadsFromCanvas(showLoadedToast: boolean): Promise<Hea
 	try {
 		const base = collectParams();
 		const setup = await readSelectedHeatingSetup(base.netName || DEFAULT_PARAMS.netName);
+		const placement = await readBoardPlacement(setup.areaShape, base.customPadPositions ?? false, base.useNtcKeepouts ?? false);
 		const bounds = setup.areaShape.bounds;
 		const boardArea = {
 			x1: bounds.left,
@@ -5502,26 +5539,29 @@ async function loadBoardAndPadsFromCanvas(showLoadedToast: boolean): Promise<Hea
 		const padCenterInsetMm = routeMarginMm + base.lineWidthMm / 2;
 		const pitchMm = Math.max(base.lineWidthMm + preferredWireSpacingMm(base, base.lineWidthMm), 0.001);
 		const padCenterGapMm = Math.max(padDiameterMm + pitchMm, padDiameterMm * 2, pitchMm);
-		const padCenters = setup.areaShape.kind === 'polygon' && base.traceShapeMode === 'circular'
-			? circularPadCenters(
-					select('terminalSide').value as AutoBoardTerminalSide,
-					{ x: bounds.centerX, y: bounds.centerY },
-					Math.min(bounds.width, bounds.height) / 2,
-					padCenterInsetMm,
-					padCenterGapMm,
-				)
-			: rectangularPadCentersForBounds(
-					select('terminalSide').value as AutoBoardTerminalSide,
-					bounds,
-					padCenterInsetMm,
-					padCenterGapMm,
-				);
-		const startPad = autoPadAnchor(padCenters.start, '1', netNameFromVoltage(base.voltageV), padDiameterMm);
-		const endPad = autoPadAnchor(padCenters.end, '2', netNameFromVoltage(base.voltageV), padDiameterMm);
+		const padCenters = base.customPadPositions
+			? { start: base.startPoint, end: base.endPoint }
+			: setup.areaShape.kind === 'polygon' && base.traceShapeMode === 'circular'
+				? circularPadCenters(
+						select('terminalSide').value as AutoBoardTerminalSide,
+						{ x: bounds.centerX, y: bounds.centerY },
+						Math.min(bounds.width, bounds.height) / 2,
+						padCenterInsetMm,
+						padCenterGapMm,
+					)
+				: rectangularPadCentersForBounds(
+						select('terminalSide').value as AutoBoardTerminalSide,
+						bounds,
+						padCenterInsetMm,
+						padCenterGapMm,
+					);
+		const startPad = placement.startPad ?? autoPadAnchor(padCenters.start, '1', netNameFromVoltage(base.voltageV), padDiameterMm);
+		const endPad = placement.endPad ?? autoPadAnchor(padCenters.end, '2', netNameFromVoltage(base.voltageV), padDiameterMm);
 		const next: HeaterRouteParams = {
 			...base,
 			area: boardArea,
 			areaShape: setup.areaShape,
+			ntcKeepouts: placement.ntcKeepouts,
 			startPoint: startPad.point,
 			endPoint: endPad.point,
 			startPad,
@@ -5554,6 +5594,9 @@ async function prepareExistingBoardForGenerate(): Promise<HeaterRouteParams | un
 }
 
 async function commitExistingPadRings(params: HeaterRouteParams): Promise<string[]> {
+	if (params.customPadPositions) {
+		return [];
+	}
 	const pads = [params.startPad, params.endPad].filter((pad): pad is PadAnchor => Boolean(pad));
 	const padIds = await createRoundPads(pads, params.netName);
 	pads.forEach((pad, index) => {
@@ -5566,7 +5609,8 @@ async function commitExistingPadRings(params: HeaterRouteParams): Promise<string
 }
 
 function usesFreeEndpointPadMode(): boolean {
-	if (traceShapeModeValue() === 'gridExpansion') {
+	const usesBoardPlacement = setupModeValue() === 'existing' && (input('customPadPositions').checked || input('ntcEnabled').checked);
+	if (usesBoardPlacement || traceShapeModeValue() === 'gridExpansion') {
 		return false;
 	}
 	const side = select('terminalSide').value;
@@ -5617,7 +5661,11 @@ async function commitExistingFreeEndpointPads(params: HeaterRouteParams): Promis
 }
 
 function autoBoardMaterial(params: HeaterRouteParams): MaterialDefinition {
-	return MATERIALS[params.materialPreset] ?? MATERIALS[AUTO_RECOMMENDED_MATERIAL_PRESET];
+	return {
+		...(MATERIALS[params.materialPreset] ?? MATERIALS[AUTO_RECOMMENDED_MATERIAL_PRESET]),
+		thicknessMm: params.materialThicknessMm,
+		resistivity: params.materialResistivity,
+	};
 }
 
 function autoPadAnchor(point: Point, padNumber: '1' | '2', netName: string, diameterMm: number): PadAnchor {
@@ -5935,10 +5983,14 @@ async function commitAutoBoardSetupForCalculation(calculation: CalculationResult
 	};
 }
 
-async function commitAutoBoardSetupForCandidate(candidate: MaterialComparisonCandidate): Promise<string[]> {
+async function commitAutoBoardSetupForCandidate(candidate: MaterialComparisonCandidate): Promise<{
+	ids: string[];
+	params: HeaterRouteParams;
+	route: HeaterRouteResult;
+} | undefined> {
 	const calculation = candidate.calculation;
 	if (!calculation) {
-		return [];
+		return undefined;
 	}
 	const selectedLineWidthMm = candidate.parallelResult?.recommendation.lineWidthMm
 		|| calculation.route.metrics.actualLineWidthMm
@@ -5953,7 +6005,7 @@ async function commitAutoBoardSetupForCandidate(candidate: MaterialComparisonCan
 		padDiameterMm: autoBoardPadDiameterInputMm(selectedLineWidthMm),
 		terminalSide: select('terminalSide').value as AutoBoardTerminalSide,
 	});
-	return [...created.boardOutlineIds, ...created.padIds, ...created.padRingIds];
+	return { ids: [...created.boardOutlineIds, ...created.padIds, ...created.padRingIds], params: created.plan.params, route: created.plan.route };
 }
 
 async function generateMaterialComparisonCandidate(candidateIndex: number): Promise<void> {
@@ -5962,12 +6014,20 @@ async function generateMaterialComparisonCandidate(candidateIndex: number): Prom
 		showInfo(t('heater.error.noSpacingSolution'));
 		return;
 	}
+	let calculation = candidate.calculation;
 	await withBusy(async () => {
 		const setupIds: string[] = [];
 		const autoSetupMode = setupModeValue() === 'auto';
-		await clearGenerated(false);
 		if (autoSetupMode) {
-			setupIds.push(...await commitAutoBoardSetupForCandidate(candidate));
+			await clearGenerated(false);
+			const setup = await commitAutoBoardSetupForCandidate(candidate);
+			if (!setup)
+				throw new Error('heater.error.noSpacingSolution');
+			setupIds.push(...setup.ids);
+			if (!candidate.parallelResult && (setup.params.traceShapeMode === 'serpentine' || setup.params.traceShapeMode === 'auto')) {
+				calculation = calculateSingleLineResultFromRoute(setup.params, [], setup.route);
+				candidate.calculation = calculation;
+			}
 			if (setupIds.length === 0) {
 				throw new Error('heater.error.noSpacingSolution');
 			}
@@ -5976,30 +6036,55 @@ async function generateMaterialComparisonCandidate(candidateIndex: number): Prom
 			return;
 		}
 		else {
+			const latest = collectParams();
+			if (!candidate.parallelResult) {
+				const params: HeaterRouteParams = {
+					...calculation.params,
+					area: latest.area,
+					areaShape: latest.areaShape,
+					customPadPositions: latest.customPadPositions,
+					useNtcKeepouts: latest.useNtcKeepouts,
+					ntcKeepouts: latest.ntcKeepouts,
+					startPoint: latest.startPoint,
+					endPoint: latest.endPoint,
+					startPad: latest.startPad,
+					endPad: latest.endPad,
+				};
+				calculation = calculateSingleLineResult(params, []);
+				candidate.calculation = calculation;
+			}
+			else if (latest.ntcKeepouts?.length || latest.customPadPositions) {
+				throw new Error('heater.error.placementChanged');
+			}
+			await clearGenerated(false);
 			if (usesFreeEndpointPadMode()) {
-				const existingSetup = await commitExistingFreeEndpointPads(candidate.calculation.params);
+				const existingSetup = await commitExistingFreeEndpointPads(calculation.params);
 				setupIds.push(...existingSetup.ids);
 				candidate.calculation = {
-					...candidate.calculation,
+					...calculation,
 					params: existingSetup.params,
 					route: existingSetup.route,
 				};
+				calculation = candidate.calculation;
 			}
 			else {
 				setupIds.push(...await commitExistingPadRings(collectParams()));
 			}
 		}
 		let ids: string[];
+		assertNtcClearance(collectParams(), calculation.route);
+		assertSerpentinePadClearance(calculation.params, calculation.route);
+		assertRouteClearance(calculation.route.segments, calculation.route.metrics.actualLineWidthMm, calculation.route.metrics.wireSpacingMm);
 		if (candidate.parallelResult) {
-			const output = outputForNet(candidate.parallelResult.output, candidate.calculation.params.netName);
+			const output = outputForNet(candidate.parallelResult.output, calculation.params.netName);
 			ids = await createTrackGroups(output.groups);
 		}
 		else {
-			const segments = segmentsForPcbOutput(candidate.calculation);
+			const segments = segmentsForPcbOutput(calculation);
 			ids = await createTrackSegments(
 				segments,
-				candidate.calculation.route.metrics.actualLineWidthMm,
-				candidate.calculation.params.netName,
+				calculation.route.metrics.actualLineWidthMm,
+				calculation.params.netName,
 			);
 		}
 		if (ids.length === 0) {
@@ -6015,14 +6100,14 @@ async function generateMaterialComparisonCandidate(candidateIndex: number): Prom
 		}));
 		renderMaterialComparisonDialog();
 		if (candidate.parallelResult) {
-			renderParallelLiteResult(candidate.parallelResult, candidate.calculation.params);
+			renderParallelLiteResult(candidate.parallelResult, calculation.params);
 		}
 		else {
-			renderCalculation(candidate.calculation);
+			renderCalculation(calculation);
 		}
 		updateButtons();
 		showToast(t('heater.toast.generateDone'));
-		maybeShowLineWidthSpacingAdvice(candidate.calculation.route);
+		maybeShowLineWidthSpacingAdvice(calculation.route);
 	}, 'generateRoute');
 }
 
@@ -6095,8 +6180,14 @@ async function handleGenerate(): Promise<void> {
 			profileLog('handleGenerate:commitExistingPadRings:done', { ids: setupIds.length });
 		}
 		let ids: string[];
+		assertNtcClearance(outputParams, outputRoute);
+		assertSerpentinePadClearance(outputParams, outputRoute);
+		assertGridPlacementInvariants(outputParams, outputRoute);
+		assertRouteClearance(outputRoute.segments, outputRoute.metrics.actualLineWidthMm, outputRoute.metrics.wireSpacingMm);
 		if (
 			calculation.params.traceShapeMode !== 'gridExpansion'
+			&& !outputParams.ntcKeepouts?.length
+			&& !outputParams.customPadPositions
 			&& lastParallelLiteResult
 			&& _parallelResultImprovesResistance(calculation, lastParallelLiteResult)
 		) {
@@ -6124,6 +6215,10 @@ async function handleGenerate(): Promise<void> {
 		}
 		generatedIds = ids;
 		await setStoredIds('generated', ids);
+		if (outputRoute !== calculation.route || outputParams !== calculation.params) {
+			const outputCalculation = calculateSingleLineResultFromRoute(outputParams, validateParams(outputParams), outputRoute);
+			renderCalculation(outputCalculation);
+		}
 		updateButtons();
 		await nextPaint();
 		showToast(t('heater.toast.generateDone'));

@@ -126,6 +126,15 @@
 				</div>
 			</section>
 
+			<section class="section placement-section" hidden>
+				<div class="section-title"><h2 data-i18n="heater.section.placement"></h2></div>
+				<label class="toggle-row"><input id="customPadPositions" type="checkbox" /><span data-i18n="heater.field.customPadPositions"></span></label>
+				<p class="mode-subtitle" data-i18n="heater.placement.padHint"></p>
+				<label class="toggle-row"><input id="ntcEnabled" type="checkbox" /><span data-i18n="heater.field.ntcEnabled"></span></label>
+				<p class="mode-subtitle" data-i18n="heater.placement.ntcHint"></p>
+				<div hidden><input id="startX" type="number" /><input id="startY" type="number" /><input id="endX" type="number" /><input id="endY" type="number" /></div>
+			</section>
+
 			<section class="section main-params-section">
 				<div class="section-title">
 					<h2 data-i18n="heater.section.mainParams"></h2>
@@ -139,6 +148,14 @@
 						<input id="autoMaterialRecommend" type="checkbox" />
 						<span class="toggle-track" aria-hidden="true"></span>
 						<span class="toggle-copy" data-i18n="heater.material.autoRecommend"></span>
+					</label>
+					<label class="field">
+						<span data-i18n="heater.field.thickness"></span>
+						<input id="materialThicknessMm" type="number" step="0.0001" min="0" />
+					</label>
+					<label class="field">
+						<span data-i18n="heater.field.resistivity"></span>
+						<input id="materialResistivity" type="number" step="0.0001" min="0" />
 					</label>
 					<label class="field">
 						<span data-i18n="heater.field.boardWidth"></span>
@@ -249,31 +266,7 @@
 							</div>
 						</div>
 
-						<div class="subsection">
-							<div class="section-title compact">
-								<h2 data-i18n="heater.section.points"></h2>
-								<button class="ghost small" id="pickStart" type="button" data-i18n="heater.pick.start"></button>
-								<button class="ghost small" id="pickEnd" type="button" data-i18n="heater.pick.end"></button>
-							</div>
-							<div class="grid two">
-								<label class="field">
-									<span data-i18n="heater.field.startX"></span>
-									<input id="startX" type="number" step="0.01" />
-								</label>
-								<label class="field">
-									<span data-i18n="heater.field.startY"></span>
-									<input id="startY" type="number" step="0.01" />
-								</label>
-								<label class="field">
-									<span data-i18n="heater.field.endX"></span>
-									<input id="endX" type="number" step="0.01" />
-								</label>
-								<label class="field">
-									<span data-i18n="heater.field.endY"></span>
-									<input id="endY" type="number" step="0.01" />
-								</label>
-							</div>
-						</div>
+
 
 						<div class="subsection">
 							<div class="section-title compact">
@@ -318,14 +311,6 @@
 								<h2 data-i18n="heater.section.material"></h2>
 							</div>
 							<div class="grid two">
-								<label class="field">
-									<span data-i18n="heater.field.thickness"></span>
-									<input id="materialThicknessMm" type="number" step="0.0001" min="0" />
-								</label>
-								<label class="field">
-									<span data-i18n="heater.field.resistivity"></span>
-									<input id="materialResistivity" type="number" step="0.0001" min="0" />
-								</label>
 								<label class="field">
 									<span data-i18n="heater.field.groupCount"></span>
 									<input id="groupCount" type="number" step="1" min="1" />

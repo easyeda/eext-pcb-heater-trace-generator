@@ -8,6 +8,7 @@ export { assertPcbDocument, getMousePositionMm, runDrcCheck } from './pcb/docume
 export { readBoardOutlineAreaShape } from './pcb/outline';
 export { createPadRings } from './pcb/padRings';
 export { createRoundPads } from './pcb/pads';
+export { readBoardPlacement } from './pcb/placement';
 export { readSelectedHeatingSetup } from './pcb/selection';
 export { getStoredIds, getStoredParams, setStoredIds, setStoredParams } from './pcb/storage';
 export { createTrackGroups, createTrackSegments, removePrimitives, removeTrackPrimitivesByNet } from './pcb/tracks';

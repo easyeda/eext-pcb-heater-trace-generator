@@ -2,61 +2,52 @@
 var edaEsbuildExportName = (() => {
   // src/defaults.ts
   var MATERIALS = {
-    "cu-0.03": {
-      preset: "cu-0.03",
-      labelKey: "heater.material.cu003",
+    cu: {
+      preset: "cu",
+      labelKey: "heater.material.cu",
       thicknessMm: 0.03,
       resistivity: 0.067,
       specLabel: "250/360/500",
       recommendedProducts: ["pi", "silicone"],
       readonly: true
     },
-    "cu-0.05": {
-      preset: "cu-0.05",
-      labelKey: "heater.material.cu005",
-      thicknessMm: 0.05,
-      resistivity: 0.067,
-      specLabel: "250/360/500",
-      recommendedProducts: ["pi", "silicone"],
-      readonly: true
-    },
-    "sus304-0.03": {
-      preset: "sus304-0.03",
-      labelKey: "heater.material.sus304003",
+    sus304: {
+      preset: "sus304",
+      labelKey: "heater.material.sus304",
       thicknessMm: 0.03,
       resistivity: 0.768,
       specLabel: "250/360/500",
       recommendedProducts: ["pi", "silicone"],
       readonly: true
     },
-    "sus304-0.05": {
-      preset: "sus304-0.05",
-      labelKey: "heater.material.sus304005",
-      thicknessMm: 0.05,
-      resistivity: 0.768,
-      specLabel: "250/360/500",
-      recommendedProducts: ["pi", "silicone"],
-      readonly: true
-    },
-    "fecral-0.03": {
-      preset: "fecral-0.03",
-      labelKey: "heater.material.fecral003",
+    fecral: {
+      preset: "fecral",
+      labelKey: "heater.material.fecral",
       thicknessMm: 0.03,
       resistivity: 1.36,
       specLabel: "378",
       recommendedProducts: ["pi"],
       readonly: true
     },
-    "brass-0.03": {
-      preset: "brass-0.03",
-      labelKey: "heater.material.brass003",
+    brass: {
+      preset: "brass",
+      labelKey: "heater.material.brass",
       thicknessMm: 0.03,
       resistivity: 0.07,
       specLabel: "250/360/500",
       recommendedProducts: ["pi", "silicone"],
       readonly: true
     },
-    "custom": {
+    constantan: {
+      preset: "constantan",
+      labelKey: "heater.material.constantan",
+      thicknessMm: 0.03,
+      resistivity: 0.49,
+      specLabel: "-",
+      recommendedProducts: ["pi", "silicone"],
+      readonly: true
+    },
+    custom: {
       preset: "custom",
       labelKey: "heater.material.custom",
       thicknessMm: 0.03,
@@ -113,9 +104,9 @@ var edaEsbuildExportName = (() => {
     voltageV: 50,
     targetPowerW: 50,
     productType: "pi",
-    materialPreset: "sus304-0.03",
-    materialThicknessMm: MATERIALS["sus304-0.03"].thicknessMm,
-    materialResistivity: MATERIALS["sus304-0.03"].resistivity,
+    materialPreset: "sus304",
+    materialThicknessMm: MATERIALS.sus304.thicknessMm,
+    materialResistivity: MATERIALS.sus304.resistivity,
     groupCount: 1,
     doubleLayer: false,
     cornerStyle: "arc",
@@ -201,8 +192,375 @@ var edaEsbuildExportName = (() => {
     };
   }
 
-  // src/geometry.ts
+  // src/placement.ts
+  function withoutInactiveNtcKeepouts(params) {
+    return !params.useNtcKeepouts && params.ntcKeepouts?.length ? { ...params, ntcKeepouts: void 0 } : params;
+  }
+  function pointInsideRing(point, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const a = ring[i];
+      const b = ring[j];
+      if (a.y > point.y !== b.y > point.y && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+  function placementIssues(params) {
+    const errors = [];
+    const shape = params.areaShape;
+    const contains = (point) => Number.isFinite(point.x) && Number.isFinite(point.y) && pointInsideRing(point, shape.rings[0]) && !shape.rings.slice(1).some((ring) => pointInsideRing(point, ring));
+    if (params.customPadPositions) {
+      if (!params.startPad?.isExisting || !params.endPad?.isExisting)
+        errors.push("heater.error.placeTwoPads");
+      for (const pad of [params.startPad, params.endPad]) {
+        if (pad && !contains(pad.point))
+          errors.push("heater.error.customPadOutside");
+      }
+    }
+    if (params.useNtcKeepouts && !params.ntcKeepouts?.length)
+      errors.push("heater.error.placeNtcKeepout");
+    for (const ntc of params.useNtcKeepouts ? params.ntcKeepouts ?? [] : []) {
+      if (![ntc.center.x, ntc.center.y, ntc.widthMm, ntc.heightMm, ntc.clearanceMm].every(Number.isFinite) || ntc.widthMm <= 0 || ntc.heightMm <= 0 || ntc.clearanceMm < 0) {
+        errors.push("heater.error.readKeepoutFailed");
+        continue;
+      }
+      const box = ntcBounds(ntc, ntc.clearanceMm);
+      for (const pad of [params.startPad, params.endPad]) {
+        if (!pad)
+          continue;
+        const dx = Math.max(box.left - pad.point.x, 0, pad.point.x - box.right);
+        const dy = Math.max(box.top - pad.point.y, 0, pad.point.y - box.bottom);
+        if (Math.hypot(dx, dy) < padOuterRadius(pad)) {
+          errors.push("heater.error.ntcPadOverlap");
+          break;
+        }
+      }
+    }
+    return [...new Set(errors)];
+  }
+  function ntcBounds(ntc, expansionMm = 0) {
+    return { left: ntc.center.x - ntc.widthMm / 2 - expansionMm, right: ntc.center.x + ntc.widthMm / 2 + expansionMm, top: ntc.center.y - ntc.heightMm / 2 - expansionMm, bottom: ntc.center.y + ntc.heightMm / 2 + expansionMm };
+  }
+  function withNtcRoutingHole(params, lineWidthMm = params.lineWidthMm, extraClearanceMm = 0) {
+    if (!params.useNtcKeepouts || !params.ntcKeepouts?.length)
+      return params;
+    const boxes = params.ntcKeepouts.map((ntc) => ntcBounds(ntc, ntc.clearanceMm + lineWidthMm / 2 + params.minSpacingMm + extraClearanceMm));
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i];
+        const b = boxes[j];
+        if (a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top) {
+          boxes[i] = { left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom) };
+          boxes.splice(j, 1);
+          i = -1;
+          break;
+        }
+      }
+    }
+    const rings = boxes.map((box) => [{ x: box.left, y: box.top }, { x: box.left, y: box.bottom }, { x: box.right, y: box.bottom }, { x: box.right, y: box.top }, { x: box.left, y: box.top }]);
+    const areaShape = { ...params.areaShape, rings: [...params.areaShape.rings, ...rings] };
+    return { ...params, areaShape };
+  }
+  function segmentCrossesBox(start, end, box) {
+    let low = 0;
+    let high = 1;
+    for (const [origin, delta, min, max] of [
+      [start.x, end.x - start.x, box.left, box.right],
+      [start.y, end.y - start.y, box.top, box.bottom]
+    ]) {
+      if (Math.abs(delta) < 1e-10) {
+        if (origin < min || origin > max) {
+          return false;
+        }
+        continue;
+      }
+      const first = (min - origin) / delta;
+      const last = (max - origin) / delta;
+      low = Math.max(low, Math.min(first, last));
+      high = Math.min(high, Math.max(first, last));
+      if (low > high) {
+        return false;
+      }
+    }
+    return true;
+  }
+  function assertNtcClearance(params, route) {
+    if (!params.useNtcKeepouts)
+      return;
+    for (const ntc of params.ntcKeepouts ?? []) {
+      const box = ntcBounds(ntc, ntc.clearanceMm + params.minSpacingMm + route.metrics.actualLineWidthMm / 2 - 1e-6);
+      if (route.segments.some((segment) => segmentCrossesBox(segment.start, segment.end, box)))
+        throw new Error("heater.error.ntcRouteCollision");
+    }
+  }
+  function padOuterRadius(pad) {
+    const diameter = pad.keepoutDiameterMm ?? pad.diameterMm ?? 3;
+    return diameter / 2 + (pad.isExisting ? 0 : diameter < 2 ? 0.25 : 0.5);
+  }
+  function gridPlacementMeasurements(params, route) {
+    const width = route.metrics.actualLineWidthMm;
+    const points = route.segments.flatMap((segment) => [segment.start, segment.end]);
+    const bounds = params.areaShape.bounds;
+    const edges = [
+      Math.min(...points.map((point) => point.x)) - bounds.left - width / 2,
+      bounds.right - Math.max(...points.map((point) => point.x)) - width / 2,
+      Math.min(...points.map((point) => point.y)) - bounds.top - width / 2,
+      bounds.bottom - Math.max(...points.map((point) => point.y)) - width / 2
+    ];
+    for (const pad of [params.startPad, params.endPad]) {
+      if (!pad) {
+        continue;
+      }
+      const radius = padOuterRadius(pad);
+      const padEdges = [pad.point.x - bounds.left - radius, bounds.right - pad.point.x - radius, pad.point.y - bounds.top - radius, bounds.bottom - pad.point.y - radius];
+      padEdges.forEach((edge, index) => {
+        edges[index] = Math.min(edges[index], edge);
+      });
+    }
+    let spacingMm = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < route.segments.length; i += 1) {
+      for (let j = i + 2; j < route.segments.length; j += 1) {
+        const a = route.segments[i];
+        const b = route.segments[j];
+        if (a.layer !== b.layer) {
+          continue;
+        }
+        for (const [axis, cross2] of [["x", "y"], ["y", "x"]]) {
+          if (Math.abs(a.start[cross2] - a.end[cross2]) > 1e-6 || Math.abs(b.start[cross2] - b.end[cross2]) > 1e-6) {
+            continue;
+          }
+          const overlap = Math.min(Math.max(a.start[axis], a.end[axis]), Math.max(b.start[axis], b.end[axis])) - Math.max(Math.min(a.start[axis], a.end[axis]), Math.min(b.start[axis], b.end[axis]));
+          const separation = Math.abs(a.start[cross2] - b.start[cross2]);
+          if (overlap > 1e-6 && separation > 1e-6) {
+            spacingMm = Math.min(spacingMm, separation - width);
+          }
+        }
+      }
+    }
+    return { edges, spacingMm };
+  }
+  function assertGridPlacementInvariants(params, route) {
+    if (params.traceShapeMode !== "gridExpansion" || !params.customPadPositions && !params.useNtcKeepouts) {
+      return;
+    }
+    const { edges, spacingMm } = gridPlacementMeasurements(params, route);
+    if (Math.max(...edges) - Math.min(...edges) > 1e-3 || spacingMm + 1e-3 < route.metrics.wireSpacingMm) {
+      throw new Error("heater.error.gridPlacementConflict");
+    }
+  }
+
+  // src/padClearance.ts
+  var distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  function pointSegmentDistance(point, a, b) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const length2 = dx * dx + dy * dy;
+    const t2 = length2 > 1e-12 ? Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / length2)) : 0;
+    return Math.hypot(point.x - a.x - t2 * dx, point.y - a.y - t2 * dy);
+  }
+  function connectionSegments(segments, pad, atStart, width, spacing) {
+    const allowed = /* @__PURE__ */ new Set();
+    const first = atStart ? segments[0]?.start : segments[segments.length - 1]?.end;
+    const copperRadius = padOuterRadius(pad) + width / 2;
+    if (!first || distance(first, pad.point) > copperRadius + 1e-3)
+      return allowed;
+    for (let offset = 0; offset < segments.length; offset += 1) {
+      const index = atStart ? offset : segments.length - 1 - offset;
+      const segment = segments[index];
+      const start = atStart ? segment.start : segment.end;
+      const end = atStart ? segment.end : segment.start;
+      if (distance(end, pad.point) + 1e-6 < distance(start, pad.point))
+        break;
+      allowed.add(index);
+      if (distance(end, pad.point) >= copperRadius + spacing - 1e-6)
+        break;
+    }
+    return allowed;
+  }
+  function segmentsFromPoints(points) {
+    return points.slice(1).map((end, index) => ({ start: points[index], end, layer: "top", role: "heater" }));
+  }
+  function separateSerpentinePadCopper(points, params) {
+    if (params.traceShapeMode !== "serpentine" && params.traceShapeMode !== "auto")
+      return points;
+    const result = points.map((point) => ({ ...point }));
+    const bounds = params.areaShape.bounds;
+    for (const [pad, atStart] of [[params.startPad, true], [params.endPad, false]]) {
+      if (!pad)
+        continue;
+      const segments = segmentsFromPoints(result);
+      const allowed = connectionSegments(segments, pad, atStart, params.lineWidthMm, params.minSpacingMm);
+      const radius = padOuterRadius(pad) + params.lineWidthMm / 2 + params.minSpacingMm;
+      const sides = [
+        { axis: "x", increasing: true, edgeDistance: pad.point.x - bounds.left },
+        { axis: "x", increasing: false, edgeDistance: bounds.right - pad.point.x },
+        { axis: "y", increasing: true, edgeDistance: pad.point.y - bounds.top },
+        { axis: "y", increasing: false, edgeDistance: bounds.bottom - pad.point.y }
+      ];
+      const side = sides.sort((a, b) => a.edgeDistance - b.edgeDistance)[0];
+      const boundary = pad.point[side.axis] + (side.increasing ? radius : -radius);
+      for (let index = 0; index < segments.length; index += 1) {
+        if (allowed.has(index) || pointSegmentDistance(pad.point, result[index], result[index + 1]) >= radius - 1e-6)
+          continue;
+        for (const pointIndex of [index, index + 1]) {
+          if (pointIndex === 0 || pointIndex === result.length - 1)
+            continue;
+          result[pointIndex][side.axis] = side.increasing ? Math.max(result[pointIndex][side.axis], boundary) : Math.min(result[pointIndex][side.axis], boundary);
+        }
+      }
+    }
+    return result;
+  }
+  function serpentinePadCopperSpacing(params, route) {
+    let minimum = Infinity;
+    for (const [pad, atStart] of [[params.startPad, true], [params.endPad, false]]) {
+      if (!pad)
+        continue;
+      const allowed = connectionSegments(route.segments, pad, atStart, route.metrics.actualLineWidthMm, params.minSpacingMm);
+      for (const [index, segment] of route.segments.entries()) {
+        if (!allowed.has(index))
+          minimum = Math.min(minimum, pointSegmentDistance(pad.point, segment.start, segment.end) - padOuterRadius(pad) - route.metrics.actualLineWidthMm / 2);
+      }
+    }
+    return minimum;
+  }
+  function assertSerpentinePadClearance(params, route) {
+    if ((params.traceShapeMode === "serpentine" || params.traceShapeMode === "auto") && serpentinePadCopperSpacing(params, route) + 1e-3 < params.minSpacingMm) {
+      throw new Error("heater.error.padRouteCollision");
+    }
+  }
+
+  // src/routeClearance.ts
   var EPS = 1e-6;
+  var distance2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  var cross = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  var spacingCache = /* @__PURE__ */ new WeakMap();
+  function matchesSnapshot(segments, snapshot) {
+    if (snapshot.length !== segments.length * 5)
+      return false;
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i];
+      const offset = i * 5;
+      if (snapshot[offset] !== segment.start.x || snapshot[offset + 1] !== segment.start.y || snapshot[offset + 2] !== segment.end.x || snapshot[offset + 3] !== segment.end.y || snapshot[offset + 4] !== (segment.layer === "top" ? 0 : 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  function pointSegmentDistance2(p, a, b) {
+    const length2 = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+    const t2 = length2 > EPS ** 2 ? Math.max(0, Math.min(1, ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / length2)) : 0;
+    return distance2(p, { x: a.x + t2 * (b.x - a.x), y: a.y + t2 * (b.y - a.y) });
+  }
+  function segmentDistance(a, b) {
+    if (cross(a.start, a.end, b.start) * cross(a.start, a.end, b.end) < 0 && cross(b.start, b.end, a.start) * cross(b.start, b.end, a.end) < 0) {
+      return 0;
+    }
+    return Math.min(pointSegmentDistance2(a.start, b.start, b.end), pointSegmentDistance2(a.end, b.start, b.end), pointSegmentDistance2(b.start, a.start, a.end), pointSegmentDistance2(b.end, a.start, a.end));
+  }
+  function inspectRouteSpacing(segments, widthMm, requiredSpacingMm) {
+    const cached = spacingCache.get(segments);
+    if (cached && cached.widthMm === widthMm && cached.requiredSpacingMm === requiredSpacingMm && matchesSnapshot(segments, cached.snapshot))
+      return { ...cached.result, pair: cached.result.pair?.slice() };
+    const turns = [0];
+    const breaks = [0];
+    for (let i = 1; i < segments.length; i += 1) {
+      const a = segments[i - 1];
+      const b = segments[i];
+      const connected = a.layer === b.layer && distance2(a.end, b.start) < EPS;
+      const angle = Math.atan2(a.end.y - a.start.y, a.end.x - a.start.x) - Math.atan2(b.end.y - b.start.y, b.end.x - b.start.x);
+      turns[i] = turns[i - 1] + Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle)));
+      breaks[i] = breaks[i - 1] + (connected ? 0 : 1);
+    }
+    let minimum = Number.POSITIVE_INFINITY;
+    let pair;
+    const clearance = Math.max(EPS, widthMm + requiredSpacingMm);
+    const boxes = segments.map((segment) => ({ minX: Math.min(segment.start.x, segment.end.x), maxX: Math.max(segment.start.x, segment.end.x), minY: Math.min(segment.start.y, segment.end.y), maxY: Math.max(segment.start.y, segment.end.y) }));
+    const compare = (i, j) => {
+      if (segments[i].layer !== segments[j].layer || breaks[j] === breaks[i] && turns[j] - turns[i] < Math.PI - EPS) {
+        return;
+      }
+      const a = boxes[i];
+      const b = boxes[j];
+      const dx = Math.max(0, a.minX - b.maxX, b.minX - a.maxX);
+      const dy = Math.max(0, a.minY - b.maxY, b.minY - a.maxY);
+      if (dx * dx + dy * dy > (clearance + EPS) ** 2)
+        return;
+      const spacing = segmentDistance(segments[i], segments[j]) - widthMm;
+      if (spacing < minimum) {
+        minimum = spacing;
+        pair = [i, j];
+      }
+    };
+    if (segments.length < 256) {
+      for (let i = 0; i < segments.length; i += 1) {
+        for (let j = i + 1; j < segments.length; j += 1)
+          compare(i, j);
+      }
+    } else {
+      const buckets = /* @__PURE__ */ new Map();
+      const longSegments = [];
+      for (let j = 0; j < segments.length; j += 1) {
+        const box = boxes[j];
+        const left = Math.floor((box.minX - clearance - EPS) / clearance);
+        const right = Math.floor((box.maxX + clearance + EPS) / clearance);
+        const top = Math.floor((box.minY - clearance - EPS) / clearance);
+        const bottom = Math.floor((box.maxY + clearance + EPS) / clearance);
+        const large = (right - left + 1) * (bottom - top + 1) > 256;
+        if (large) {
+          for (let i = 0; i < j; i += 1)
+            compare(i, j);
+        } else {
+          const seen = /* @__PURE__ */ new Set();
+          for (let x = left; x <= right; x += 1) {
+            for (let y = top; y <= bottom; y += 1) {
+              for (const i of buckets.get(`${segments[j].layer}:${x},${y}`) ?? []) {
+                if (!seen.has(i)) {
+                  seen.add(i);
+                  compare(i, j);
+                }
+              }
+            }
+          }
+          for (const i of longSegments)
+            compare(i, j);
+        }
+        if (large) {
+          longSegments.push(j);
+          continue;
+        }
+        for (let x = Math.floor(box.minX / clearance); x <= Math.floor(box.maxX / clearance); x += 1) {
+          for (let y = Math.floor(box.minY / clearance); y <= Math.floor(box.maxY / clearance); y += 1) {
+            const key = `${segments[j].layer}:${x},${y}`;
+            const bucket = buckets.get(key);
+            if (bucket)
+              bucket.push(j);
+            else
+              buckets.set(key, [j]);
+          }
+        }
+      }
+    }
+    const result = { spacingMm: minimum, pair };
+    const snapshot = new Float64Array(segments.length * 5);
+    segments.forEach((segment, index) => {
+      snapshot.set([segment.start.x, segment.start.y, segment.end.x, segment.end.y, segment.layer === "top" ? 0 : 1], index * 5);
+    });
+    spacingCache.set(segments, { widthMm, requiredSpacingMm, snapshot, result });
+    return { ...result, pair: pair?.slice() };
+  }
+  function assertRouteClearance(segments, widthMm, spacingMm) {
+    const result = inspectRouteSpacing(segments, widthMm, spacingMm);
+    if (result.spacingMm + 1e-3 < spacingMm) {
+      console.error("[Heater]", "Route copper clearance failed", JSON.stringify({ ...result, widthMm, requiredSpacingMm: spacingMm, segments: result.pair?.map((index) => segments[index]) }));
+      throw new Error("heater.error.routeOverlap");
+    }
+  }
+
+  // src/geometry.ts
+  var EPS2 = 1e-6;
   var BOUNDARY_EPS = 0.01;
   var AREA_PRIORITY_LINE_WIDTHS_MM = [1, 1.5, 2, 2.5, 3];
   var DEFAULT_PAD_DIAMETER_MM = 3;
@@ -313,11 +671,11 @@ var edaEsbuildExportName = (() => {
       centerY: top + height / 2
     };
   }
-  function distance(a, b) {
+  function distance3(a, b) {
     return Math.hypot(a.x - b.x, a.y - b.y);
   }
   function segmentLength(segment) {
-    return distance(segment.start, segment.end);
+    return distance3(segment.start, segment.end);
   }
   function polygonArea(points) {
     let sum = 0;
@@ -341,7 +699,7 @@ var edaEsbuildExportName = (() => {
     const cleaned = [];
     for (const point of points) {
       const last = cleaned[cleaned.length - 1];
-      if (!last || distance(last, point) > EPS) {
+      if (!last || distance3(last, point) > EPS2) {
         cleaned.push({ ...point });
       }
     }
@@ -353,7 +711,7 @@ var edaEsbuildExportName = (() => {
     }
     const first = points[0];
     const last = points[points.length - 1];
-    if (distance(first, last) <= EPS) {
+    if (distance3(first, last) <= EPS2) {
       return points;
     }
     return [...points, { ...first }];
@@ -379,7 +737,7 @@ var edaEsbuildExportName = (() => {
     for (let index = 0, previousIndex = ring.length - 1; index < ring.length; previousIndex = index, index += 1) {
       const current = ring[index];
       const previous = ring[previousIndex];
-      const intersects = current.y > point.y !== previous.y > point.y && point.x < (previous.x - current.x) * (point.y - current.y) / (previous.y - current.y + EPS) + current.x;
+      const intersects = current.y > point.y !== previous.y > point.y && point.x < (previous.x - current.x) * (point.y - current.y) / (previous.y - current.y + EPS2) + current.x;
       if (intersects) {
         inside = !inside;
       }
@@ -404,7 +762,7 @@ var edaEsbuildExportName = (() => {
     return pointInShape(shape, point) || pointOnShapeBoundary(shape, point);
   }
   function segmentInsideShape(shape, start, end) {
-    const steps = Math.max(4, Math.ceil(distance(start, end) / 1.5));
+    const steps = Math.max(4, Math.ceil(distance3(start, end) / 1.5));
     for (let index = 0; index <= steps; index += 1) {
       const ratio = index / steps;
       const point = {
@@ -419,18 +777,18 @@ var edaEsbuildExportName = (() => {
   }
   function pointToSegmentDistance(point, start, end) {
     const lengthSquared = (end.x - start.x) ** 2 + (end.y - start.y) ** 2;
-    if (lengthSquared <= EPS) {
-      return distance(point, start);
+    if (lengthSquared <= EPS2) {
+      return distance3(point, start);
     }
     const t2 = Math.max(0, Math.min(1, ((point.x - start.x) * (end.x - start.x) + (point.y - start.y) * (end.y - start.y)) / lengthSquared));
-    return distance(point, {
+    return distance3(point, {
       x: start.x + t2 * (end.x - start.x),
       y: start.y + t2 * (end.y - start.y)
     });
   }
   function closestPointOnSegment(point, start, end) {
     const lengthSquared = (end.x - start.x) ** 2 + (end.y - start.y) ** 2;
-    if (lengthSquared <= EPS) {
+    if (lengthSquared <= EPS2) {
       return { ...start };
     }
     const t2 = Math.max(0, Math.min(1, ((point.x - start.x) * (end.x - start.x) + (point.y - start.y) * (end.y - start.y)) / lengthSquared));
@@ -445,7 +803,7 @@ var edaEsbuildExportName = (() => {
     for (const ring of shape.rings) {
       for (let index = 0; index < ring.length - 1; index += 1) {
         const candidate = closestPointOnSegment(point, ring[index], ring[index + 1]);
-        const candidateDistance = distance(point, candidate);
+        const candidateDistance = distance3(point, candidate);
         if (candidateDistance < nearestDistance) {
           nearest = candidate;
           nearestDistance = candidateDistance;
@@ -477,13 +835,13 @@ var edaEsbuildExportName = (() => {
   }
   function orientation(a, b, c) {
     const value = (b.y - a.y) * (c.x - b.x) - (b.x - a.x) * (c.y - b.y);
-    if (Math.abs(value) <= EPS) {
+    if (Math.abs(value) <= EPS2) {
       return 0;
     }
     return value > 0 ? 1 : 2;
   }
   function onSegment(a, b, c) {
-    return b.x <= Math.max(a.x, c.x) + EPS && b.x + EPS >= Math.min(a.x, c.x) && b.y <= Math.max(a.y, c.y) + EPS && b.y + EPS >= Math.min(a.y, c.y);
+    return b.x <= Math.max(a.x, c.x) + EPS2 && b.x + EPS2 >= Math.min(a.x, c.x) && b.y <= Math.max(a.y, c.y) + EPS2 && b.y + EPS2 >= Math.min(a.y, c.y);
   }
   function segmentsIntersect(aStart, aEnd, bStart, bEnd) {
     const o1 = orientation(aStart, aEnd, bStart);
@@ -509,7 +867,7 @@ var edaEsbuildExportName = (() => {
   function occupiedSegments(points) {
     const segments = [];
     for (let index = 1; index < points.length; index += 1) {
-      if (distance(points[index - 1], points[index]) > EPS) {
+      if (distance3(points[index - 1], points[index]) > EPS2) {
         segments.push({ start: points[index - 1], end: points[index], layer: "top", role: "heater" });
       }
     }
@@ -533,21 +891,21 @@ var edaEsbuildExportName = (() => {
       return Math.sqrt(Math.max(0, keepout.radiusMm ** 2 - dy ** 2)) + (keepout.endCapMarginMm ?? 0);
     }
     const inwardDistance = padProjectionInwardDistanceMm(keepout, y);
-    if (inwardDistance !== void 0 && inwardDistance >= -EPS && inwardDistance <= (keepout.projectionDepthMm ?? 0) + EPS) {
+    if (inwardDistance !== void 0 && inwardDistance >= -EPS2 && inwardDistance <= (keepout.projectionDepthMm ?? 0) + EPS2) {
       return keepout.radiusMm + (keepout.endCapMarginMm ?? 0);
     }
     return void 0;
   }
   function pointInsidePadKeepout(point, keepout, allowedTouchPoints = []) {
-    if (allowedTouchPoints.some((allowed) => distance(point, allowed) <= EPS)) {
+    if (allowedTouchPoints.some((allowed) => distance3(point, allowed) <= EPS2)) {
       return false;
     }
     const halfWidth = padKeepoutBlockedHalfWidthMm(keepout, point.y);
-    return halfWidth !== void 0 && Math.abs(point.x - keepout.center.x) < halfWidth - EPS;
+    return halfWidth !== void 0 && Math.abs(point.x - keepout.center.x) < halfWidth - EPS2;
   }
   function segmentIntersectsPadKeepout(start, end, keepout, allowedTouchPoints = []) {
     const touchesAllowedPad = allowedTouchPoints.some(
-      (allowed) => distance(allowed, keepout.center) <= EPS && (distance(start, allowed) <= EPS || distance(end, allowed) <= EPS)
+      (allowed) => distance3(allowed, keepout.center) <= EPS2 && (distance3(start, allowed) <= EPS2 || distance3(end, allowed) <= EPS2)
     );
     if (touchesAllowedPad) {
       return false;
@@ -557,16 +915,16 @@ var edaEsbuildExportName = (() => {
       if (halfWidth !== void 0) {
         const minX = Math.min(start.x, end.x);
         const maxX = Math.max(start.x, end.x);
-        return maxX > keepout.center.x - halfWidth + EPS && minX < keepout.center.x + halfWidth - EPS;
+        return maxX > keepout.center.x - halfWidth + EPS2 && minX < keepout.center.x + halfWidth - EPS2;
       }
     }
     if (segmentParallelToSide(start, end, "left")) {
       const minY = Math.min(start.y, end.y);
       const maxY = Math.max(start.y, end.y);
       const xDistance = Math.abs(start.x - keepout.center.x);
-      if (xDistance < keepout.radiusMm - EPS) {
+      if (xDistance < keepout.radiusMm - EPS2) {
         const circleDy = Math.sqrt(Math.max(0, keepout.radiusMm ** 2 - xDistance ** 2));
-        if (maxY > keepout.center.y - circleDy + EPS && minY < keepout.center.y + circleDy - EPS) {
+        if (maxY > keepout.center.y - circleDy + EPS2 && minY < keepout.center.y + circleDy - EPS2) {
           return true;
         }
       }
@@ -574,12 +932,12 @@ var edaEsbuildExportName = (() => {
         const projectionDepthMm = keepout.projectionDepthMm ?? 0;
         const projectionMinY = keepout.projectionSide === "top" ? keepout.center.y : keepout.center.y - projectionDepthMm;
         const projectionMaxY = keepout.projectionSide === "top" ? keepout.center.y + projectionDepthMm : keepout.center.y;
-        if (xDistance < keepout.radiusMm - EPS && maxY > projectionMinY + EPS && minY < projectionMaxY - EPS) {
+        if (xDistance < keepout.radiusMm - EPS2 && maxY > projectionMinY + EPS2 && minY < projectionMaxY - EPS2) {
           return true;
         }
       }
     }
-    return pointToSegmentDistance(keepout.center, start, end) < keepout.radiusMm - EPS;
+    return pointToSegmentDistance(keepout.center, start, end) < keepout.radiusMm - EPS2;
   }
   function pathBlockedByPadKeepouts(path, keepouts, allowedTouchPoints = []) {
     for (let index = 1; index < path.length; index += 1) {
@@ -594,14 +952,14 @@ var edaEsbuildExportName = (() => {
     return false;
   }
   function pointBlockedByOccupied(point, occupied, params, start, end) {
-    if (distance(point, start) <= params.lineWidthMm || distance(point, end) <= params.lineWidthMm) {
+    if (distance3(point, start) <= params.lineWidthMm || distance3(point, end) <= params.lineWidthMm) {
       return false;
     }
     const clearance = centerlineClearanceMm(params);
     return occupied.some((segment) => pointToSegmentDistance(point, segment.start, segment.end) < clearance);
   }
   function segmentTouchesPoint(segment, point) {
-    return distance(segment.start, point) <= EPS || distance(segment.end, point) <= EPS;
+    return distance3(segment.start, point) <= EPS2 || distance3(segment.end, point) <= EPS2;
   }
   function pathBlockedByOccupied(path, occupied, params, allowedTouchPoints = []) {
     const clearance = centerlineClearanceMm(params);
@@ -610,7 +968,7 @@ var edaEsbuildExportName = (() => {
       const end = path[index];
       if (occupied.some((segment) => {
         const touchesAllowedPoint = allowedTouchPoints.some(
-          (point) => segmentTouchesPoint(segment, point) && (distance(start, point) <= EPS || distance(end, point) <= EPS)
+          (point) => segmentTouchesPoint(segment, point) && (distance3(start, point) <= EPS2 || distance3(end, point) <= EPS2)
         );
         return !touchesAllowedPoint && segmentToSegmentDistance(start, end, segment.start, segment.end) < clearance;
       })) {
@@ -622,14 +980,14 @@ var edaEsbuildExportName = (() => {
   function subtractBlockedRange(intervals, blockStartX, blockEndX) {
     const next = [];
     for (const interval of intervals) {
-      if (blockEndX <= interval.startX + EPS || blockStartX >= interval.endX - EPS) {
+      if (blockEndX <= interval.startX + EPS2 || blockStartX >= interval.endX - EPS2) {
         next.push(interval);
         continue;
       }
-      if (blockStartX - interval.startX > EPS) {
+      if (blockStartX - interval.startX > EPS2) {
         next.push({ ...interval, endX: Math.min(blockStartX, interval.endX) });
       }
-      if (interval.endX - blockEndX > EPS) {
+      if (interval.endX - blockEndX > EPS2) {
         next.push({ ...interval, startX: Math.max(blockEndX, interval.startX) });
       }
     }
@@ -656,11 +1014,11 @@ var edaEsbuildExportName = (() => {
       const blockStartX = keepout.center.x - dx;
       const blockEndX = keepout.center.x + dx;
       next = next.map((interval) => {
-        if (blockEndX <= interval.startX + EPS || blockStartX >= interval.endX - EPS) {
+        if (blockEndX <= interval.startX + EPS2 || blockStartX >= interval.endX - EPS2) {
           return interval;
         }
         return side === "left" ? { ...interval, startX: Math.max(interval.startX, blockEndX) } : { ...interval, endX: Math.min(interval.endX, blockStartX) };
-      }).filter((interval) => interval.endX - interval.startX > EPS);
+      }).filter((interval) => interval.endX - interval.startX > EPS2);
     }
     return next;
   }
@@ -679,13 +1037,13 @@ var edaEsbuildExportName = (() => {
     }
     xs.sort((a, b) => a - b);
     const intervals = [];
-    const fixedStep = pitchOverrideMm && pitchOverrideMm > EPS ? pitchOverrideMm : void 0;
+    const fixedStep = pitchOverrideMm && pitchOverrideMm > EPS2 ? pitchOverrideMm : void 0;
     for (let index = 0; index + 1 < xs.length; index += 2) {
       const baseStartX = xs[index] + inset;
       const baseEndX = xs[index + 1] - inset;
       const startX = reserve?.intervalSide === "left" ? Math.max(baseStartX, fixedStep && reserve.lineMm !== void 0 ? reserve.lineMm + fixedStep : baseStartX + reserve.widthMm) : baseStartX;
       const endX = reserve?.intervalSide === "right" ? Math.min(baseEndX, fixedStep && reserve.lineMm !== void 0 ? reserve.lineMm - fixedStep : baseEndX - reserve.widthMm) : baseEndX;
-      if (endX - startX > EPS) {
+      if (endX - startX > EPS2) {
         intervals.push({ y, startX, endX });
       }
     }
@@ -697,17 +1055,17 @@ var edaEsbuildExportName = (() => {
   function scanRows(shape, count, inset, reserve, pitchOverrideMm, keepouts, edgeKeepoutSide) {
     const baseCrossMin = shape.bounds.top + inset;
     const baseCrossMax = shape.bounds.bottom - inset;
-    const fixedStep = pitchOverrideMm && pitchOverrideMm > EPS ? pitchOverrideMm : void 0;
+    const fixedStep = pitchOverrideMm && pitchOverrideMm > EPS2 ? pitchOverrideMm : void 0;
     const reservedLineMm = reserve?.lineMm;
     const crossMin = reserve?.crossSide === "top" ? Math.max(baseCrossMin, fixedStep && reservedLineMm !== void 0 ? reservedLineMm + fixedStep : baseCrossMin + reserve.widthMm) : baseCrossMin;
     const crossMax = reserve?.crossSide === "bottom" ? Math.min(baseCrossMax, fixedStep && reservedLineMm !== void 0 ? reservedLineMm - fixedStep : baseCrossMax - reserve.widthMm) : baseCrossMax;
     const crossLength = crossMax - crossMin;
-    if (crossLength <= EPS || count < 2) {
+    if (crossLength <= EPS2 || count < 2) {
       return [];
     }
     const rows = [];
     const step = fixedStep ?? crossLength / (count - 1);
-    const rowCount = fixedStep ? Math.max(2, Math.floor((crossLength + EPS) / step) + 1) : count;
+    const rowCount = fixedStep ? Math.max(2, Math.floor((crossLength + EPS2) / step) + 1) : count;
     const usedCrossLength = step * (rowCount - 1);
     const firstY = crossMin + (crossLength - usedCrossLength) / 2;
     const centerWithinUsableWidth = Boolean(fixedStep);
@@ -748,7 +1106,7 @@ var edaEsbuildExportName = (() => {
     return (crossLengthMm + params.lineWidthMm) / (count + 1);
   }
   function edgeBalancedCount(params, crossLengthMm, targetPitchMm) {
-    const count = Math.floor((crossLengthMm + params.lineWidthMm) / Math.max(targetPitchMm, EPS)) - 1;
+    const count = Math.floor((crossLengthMm + params.lineWidthMm) / Math.max(targetPitchMm, EPS2)) - 1;
     return Math.max(2, count);
   }
   function leadChannelWidth(params) {
@@ -763,7 +1121,7 @@ var edaEsbuildExportName = (() => {
     const baseChannelWidth = leadChannelWidth(params);
     const horizontallyAligned = Math.abs(params.startPoint.y - params.endPoint.y) <= baseChannelWidth * 2;
     const verticallyAligned = Math.abs(params.startPoint.x - params.endPoint.x) <= baseChannelWidth * 2;
-    if (startSide !== endSide && !horizontallyAligned && !verticallyAligned && distance(params.startPoint, params.endPoint) > baseChannelWidth * 2) {
+    if (startSide !== endSide && !horizontallyAligned && !verticallyAligned && distance3(params.startPoint, params.endPoint) > baseChannelWidth * 2) {
       return void 0;
     }
     const side = startSide === endSide ? startSide : pairedPadEntrySide(params, shape.bounds);
@@ -876,8 +1234,8 @@ var edaEsbuildExportName = (() => {
     const originalShape = params.areaShape ?? rectToAreaShape(params.area);
     const shape = toScanShape(originalShape, orientation2);
     const scanParams = scanParamsForOrientation(params, shape, orientation2);
-    const pitchMm = pitchOverrideMm && pitchOverrideMm > EPS ? pitchOverrideMm : edgeBalancedPitch(params, shape.bounds.height, count);
-    const inset = pitchOverrideMm && pitchOverrideMm > EPS ? edgeBalancedInset(params, pitchMm) : edgeBalancedInset(params, pitchMm);
+    const pitchMm = pitchOverrideMm && pitchOverrideMm > EPS2 ? pitchOverrideMm : edgeBalancedPitch(params, shape.bounds.height, count);
+    const inset = pitchOverrideMm && pitchOverrideMm > EPS2 ? edgeBalancedInset(params, pitchMm) : edgeBalancedInset(params, pitchMm);
     const channel = sameSideLeadChannel(params, originalShape);
     const reserve = reserveForOrientation(channel, orientation2);
     const keepouts = scanParams.startPad || scanParams.endPad ? padKeepouts(scanParams, shape, pitchMm + centerlineClearanceMm(scanParams)) : [];
@@ -897,7 +1255,7 @@ var edaEsbuildExportName = (() => {
       spacingMm,
       heaterLengthMm,
       rowCount: rows.length,
-      valid: spacingMm + EPS >= minimumWireSpacingMm(params)
+      valid: spacingMm + EPS2 >= minimumWireSpacingMm(params)
     };
   }
   function maxSpacingMm(params) {
@@ -915,15 +1273,15 @@ var edaEsbuildExportName = (() => {
   function spacingPreferencePenalty(params, spacingMm, lineWidthMm = params.lineWidthMm) {
     const preferredSpacing = preferredWireSpacingMm(params, lineWidthMm);
     const minimumSpacing = minimumWireSpacingMm(params, lineWidthMm);
-    if (spacingMm + EPS < minimumSpacing) {
-      return 100 + (minimumSpacing - spacingMm) / Math.max(minimumSpacing, EPS);
+    if (spacingMm + EPS2 < minimumSpacing) {
+      return 100 + (minimumSpacing - spacingMm) / Math.max(minimumSpacing, EPS2);
     }
-    const ratioPenalty = Math.abs(spacingMm - preferredSpacing) / Math.max(preferredSpacing, EPS);
-    const largerThanWidthPenalty = spacingMm >= lineWidthMm ? (spacingMm - lineWidthMm) / Math.max(lineWidthMm, EPS) + 2 : 0;
+    const ratioPenalty = Math.abs(spacingMm - preferredSpacing) / Math.max(preferredSpacing, EPS2);
+    const largerThanWidthPenalty = spacingMm >= lineWidthMm ? (spacingMm - lineWidthMm) / Math.max(lineWidthMm, EPS2) + 2 : 0;
     return ratioPenalty + largerThanWidthPenalty;
   }
   function analyzeRouteCoverage(shape, segments, lineWidthMm, spacingMm) {
-    const area = Math.max(heatingAreaMm2(shape), EPS);
+    const area = Math.max(heatingAreaMm2(shape), EPS2);
     const targetCellCount = 1600;
     const rawCellSize = Math.sqrt(area / targetCellCount);
     const cellSize = Math.min(Math.max(rawCellSize, 0.5), 2);
@@ -971,12 +1329,12 @@ var edaEsbuildExportName = (() => {
     }
     const meanHeat = heatSum / total;
     const heatVariance = Math.max(0, heatSquareSum / total - meanHeat ** 2);
-    const heatCv = Math.sqrt(heatVariance) / Math.max(meanHeat, EPS);
+    const heatCv = Math.sqrt(heatVariance) / Math.max(meanHeat, EPS2);
     const allowedBlankDistance = Math.max(spacingMm, lineWidthMm) * 2;
     return {
       coverage: covered / total,
       edgeCoverage: edgeTotal > 0 ? edgeCovered / edgeTotal : covered / total,
-      blankRatio: Math.min(1, maxBlankDistance / Math.max(allowedBlankDistance, EPS)),
+      blankRatio: Math.min(1, maxBlankDistance / Math.max(allowedBlankDistance, EPS2)),
       uniformity: Math.max(0, 1 - heatCv)
     };
   }
@@ -1032,7 +1390,7 @@ var edaEsbuildExportName = (() => {
     const lastPoints = rowSegmentPoints(last.ordered[last.ordered.length - 1], last.forward);
     const routeStart = fromScanPoint(firstPoints.start, orientation2);
     const routeEnd = fromScanPoint(lastPoints.end, orientation2);
-    return distance(params.startPoint, routeStart) + distance(routeEnd, params.endPoint);
+    return distance3(params.startPoint, routeStart) + distance3(routeEnd, params.endPoint);
   }
   function recommendedLineWidthRange(params) {
     if (params.productType === "silicone") {
@@ -1078,8 +1436,8 @@ var edaEsbuildExportName = (() => {
         return void 0;
       }
       const estimated = estimatePowerForWidth(candidateParams, option.estimatedLengthMm, lineWidthMm);
-      const resistanceError = Math.abs(estimated.resistance - targetResistanceOhm) / Math.max(targetResistanceOhm, EPS);
-      const spacingPenalty = option.spacingMm <= EPS ? 100 : 0;
+      const resistanceError = Math.abs(estimated.resistance - targetResistanceOhm) / Math.max(targetResistanceOhm, EPS2);
+      const spacingPenalty = option.spacingMm <= EPS2 ? 100 : 0;
       const score = resistanceError + spacingPenalty;
       if (!best || score < best.score) {
         best = { lineWidthMm, score, resistanceOhm: estimated.resistance };
@@ -1140,7 +1498,7 @@ var edaEsbuildExportName = (() => {
     const spacingPenalty = spacingPreferencePenalty(params, option.spacingMm);
     const orientationPenalty = option.orientation === preferred ? 0 : 0.1;
     const endpointPenalty = estimateEndpointCost(params, option.orientation, option.count) / Math.max(params.areaShape.bounds.width, params.areaShape.bounds.height, 1);
-    const densityReward = option.estimatedLengthMm / Math.max(heatingAreaMm2(params.areaShape ?? rectToAreaShape(params.area)), EPS);
+    const densityReward = option.estimatedLengthMm / Math.max(heatingAreaMm2(params.areaShape ?? rectToAreaShape(params.area)), EPS2);
     return spacingPenalty + orientationPenalty + endpointPenalty - densityReward * 0.01;
   }
   function estimateFillSpacingOptions(params) {
@@ -1179,7 +1537,7 @@ var edaEsbuildExportName = (() => {
     }
     return options.sort((a, b) => fillOptionScore(params, a, preferred) - fillOptionScore(params, b, preferred));
   }
-  function estimateCircularAreaOption(params) {
+  function estimateCircularAreaOption(params, validateConnections = false) {
     const shape = params.areaShape ?? rectToAreaShape(params.area);
     const pitchMm = params.lineWidthMm + preferredWireSpacingMm(params);
     const spacingMm = pitchMm - params.lineWidthMm;
@@ -1195,25 +1553,28 @@ var edaEsbuildExportName = (() => {
       estimatedPowerW: 0,
       powerErrorRatio: 0,
       leadLengthMm: 0,
-      valid: spacingMm + EPS >= minimumWireSpacingMm(params),
+      valid: spacingMm + EPS2 >= minimumWireSpacingMm(params),
       warnings: ["heater.warning.arcApproximation"]
     };
     try {
       const path = buildCircularAreaPath(params, draft);
+      if (params.customPadPositions && validateConnections)
+        assertRouteClearance(pointsToSegments(path.points, "top", "heater"), params.lineWidthMm, spacingMm);
       const center = { x: shape.bounds.centerX, y: shape.bounds.centerY };
       const lengthMm = pathLength(path.points);
       const estimated = estimatePowerForLength(params, lengthMm);
       return {
         ...draft,
         count: path.rowCount,
+        warnings: params.customPadPositions ? [...draft.warnings, "heater.warning.circularPadCoverage"] : draft.warnings,
         pitchMm: path.pitchMm,
         spacingMm: path.spacingMm,
         estimatedLengthMm: lengthMm,
         estimatedResistanceOhm: estimated.resistance,
         estimatedPowerW: estimated.power,
         powerErrorRatio: (estimated.power - params.targetPowerW) / params.targetPowerW,
-        leadLengthMm: distance(params.startPoint, polarPoint(center, path.outerRadiusMm, pointAngle(center, params.startPoint))) + distance(params.endPoint, polarPoint(center, path.innerRadiusMm, pointAngle(center, params.endPoint))),
-        valid: path.spacingMm + EPS >= minimumWireSpacingMm(params)
+        leadLengthMm: distance3(params.startPoint, polarPoint(center, path.outerRadiusMm, pointAngle(center, params.startPoint))) + distance3(params.endPoint, polarPoint(center, path.innerRadiusMm, pointAngle(center, params.endPoint))),
+        valid: path.spacingMm + EPS2 >= minimumWireSpacingMm(params)
       };
     } catch {
       return void 0;
@@ -1231,8 +1592,8 @@ var edaEsbuildExportName = (() => {
       const previous = simplified[simplified.length - 1];
       const current = points[index];
       const next = points[index + 1];
-      const cross = (current.x - previous.x) * (next.y - current.y) - (current.y - previous.y) * (next.x - current.x);
-      if (Math.abs(cross) > EPS) {
+      const cross2 = (current.x - previous.x) * (next.y - current.y) - (current.y - previous.y) * (next.x - current.x);
+      if (Math.abs(cross2) > EPS2) {
         simplified.push(current);
       }
     }
@@ -1240,8 +1601,8 @@ var edaEsbuildExportName = (() => {
     return simplified;
   }
   function normalizedVector(from, to) {
-    const length = distance(from, to);
-    if (length <= EPS) {
+    const length = distance3(from, to);
+    if (length <= EPS2) {
       return void 0;
     }
     return {
@@ -1278,11 +1639,11 @@ var edaEsbuildExportName = (() => {
       const prev = points[index - 1];
       const corner = points[index];
       const next = points[index + 1];
-      const inLength = distance(prev, corner);
-      const outLength = distance(corner, next);
+      const inLength = distance3(prev, corner);
+      const outLength = distance3(corner, next);
       const towardPrev = normalizedVector(corner, prev);
       const towardNext = normalizedVector(corner, next);
-      if (!towardPrev || !towardNext || inLength <= EPS || outLength <= EPS) {
+      if (!towardPrev || !towardNext || inLength <= EPS2 || outLength <= EPS2) {
         addPathPoint(rounded, corner);
         continue;
       }
@@ -1309,7 +1670,7 @@ var edaEsbuildExportName = (() => {
         y: corner.y + towardNext.y * tangentMm
       };
       const bisectorLength = Math.hypot(towardPrev.x + towardNext.x, towardPrev.y + towardNext.y);
-      if (bisectorLength <= EPS) {
+      if (bisectorLength <= EPS2) {
         addPathPoint(rounded, corner);
         continue;
       }
@@ -1447,7 +1808,7 @@ var edaEsbuildExportName = (() => {
     return void 0;
   }
   function safeConnectorPath(shape, start, end, params, occupied, keepouts = []) {
-    if (distance(start, end) <= EPS) {
+    if (distance3(start, end) <= EPS2) {
       return [start];
     }
     const directPath = directConnectorPoints(start, end);
@@ -1472,9 +1833,9 @@ var edaEsbuildExportName = (() => {
   }
   function safePadChannelConnectorPath(shape, start, end, params, occupied, padAtStart, keepouts = []) {
     const via = padAtStart ? { x: start.x, y: end.y } : { x: end.x, y: start.y };
-    const path = distance(via, start) <= EPS || distance(via, end) <= EPS ? [start, end] : [start, via, end];
-    const allowedPadConnectionPoints = distance(via, start) <= EPS || distance(via, end) <= EPS ? [start, end] : [start, via, end];
-    const blockedKeepouts = keepouts.filter((keepout) => distance(keepout.center, padAtStart ? start : end) > EPS);
+    const path = distance3(via, start) <= EPS2 || distance3(via, end) <= EPS2 ? [start, end] : [start, via, end];
+    const allowedPadConnectionPoints = distance3(via, start) <= EPS2 || distance3(via, end) <= EPS2 ? [start, end] : [start, via, end];
+    const blockedKeepouts = keepouts.filter((keepout) => distance3(keepout.center, padAtStart ? start : end) > EPS2);
     const inside = path.slice(1).every((point, index) => segmentInsideShape(shape, path[index], point));
     if (inside && !pathBlockedByOccupied(path, occupied, params, [start, end]) && !pathBlockedByPadKeepouts(path, blockedKeepouts, allowedPadConnectionPoints)) {
       return path;
@@ -1483,7 +1844,7 @@ var edaEsbuildExportName = (() => {
   }
   function addPathPoint(points, point) {
     const last = points[points.length - 1];
-    if (!last || distance(last, point) > EPS) {
+    if (!last || distance3(last, point) > EPS2) {
       points.push(point);
     }
   }
@@ -1497,7 +1858,7 @@ var edaEsbuildExportName = (() => {
       if (index === 0) {
         return sum;
       }
-      return sum + distance(points[index - 1], point);
+      return sum + distance3(points[index - 1], point);
     }, 0);
   }
   function chooseRowCandidate(shape, current, row, rowIndex, fromRight, scanPath, params, forcePadChannelConnector, keepouts = []) {
@@ -1516,13 +1877,13 @@ var edaEsbuildExportName = (() => {
           if (index === 0) {
             return sum;
           }
-          return sum + distance(connector[index - 1], point);
+          return sum + distance3(connector[index - 1], point);
         }, 0);
         candidates.push({
           entry: variant.start,
           exit: variant.end,
           connector,
-          score: connectorLength - distance(variant.start, variant.end) * 0.02
+          score: connectorLength - distance3(variant.start, variant.end) * 0.02
         });
       }
     }
@@ -1548,7 +1909,7 @@ var edaEsbuildExportName = (() => {
         const completed = [...points];
         for (const point of connector.slice(1)) {
           const last = completed[completed.length - 1];
-          if (!last || distance(last, point) > EPS) {
+          if (!last || distance3(last, point) > EPS2) {
             completed.push(point);
           }
         }
@@ -1650,13 +2011,13 @@ var edaEsbuildExportName = (() => {
     return side === "left" || side === "right" ? point.x : point.y;
   }
   function segmentParallelToSide(start, end, side) {
-    return side === "left" || side === "right" ? Math.abs(start.x - end.x) <= EPS : Math.abs(start.y - end.y) <= EPS;
+    return side === "left" || side === "right" ? Math.abs(start.x - end.x) <= EPS2 : Math.abs(start.y - end.y) <= EPS2;
   }
   function directConnectorPoints(start, end) {
-    if (distance(start, end) <= EPS) {
+    if (distance3(start, end) <= EPS2) {
       return [start];
     }
-    if (Math.abs(start.x - end.x) <= EPS || Math.abs(start.y - end.y) <= EPS) {
+    if (Math.abs(start.x - end.x) <= EPS2 || Math.abs(start.y - end.y) <= EPS2) {
       return [start, end];
     }
     return [start, { x: start.x, y: end.y }, end];
@@ -1669,6 +2030,9 @@ var edaEsbuildExportName = (() => {
   }
   function padRingContactRadiusMm(params, pad, currentDistanceMm) {
     const padRadiusMm = padDiameterMm(pad) / 2;
+    if (pad.isExisting) {
+      return Math.max(0, padRadiusMm - Math.min(params.lineWidthMm / 2, padRadiusMm / 2));
+    }
     const ringLineWidthMm = padRingLineWidthMm(pad);
     const ringInnerRadiusMm = padRadiusMm;
     const ringOuterRadiusMm = padRadiusMm + ringLineWidthMm;
@@ -1685,8 +2049,8 @@ var edaEsbuildExportName = (() => {
     return padRingContactRadiusMm(params, pad, currentDistanceMm);
   }
   function padTraceEndpointAtRadius(params, pad, target, radiusMm) {
-    const legLength = distance(pad.point, target);
-    if (legLength <= EPS) {
+    const legLength = distance3(pad.point, target);
+    if (legLength <= EPS2) {
       return pad.point;
     }
     const trimMm = Math.min(radiusMm, legLength);
@@ -1697,12 +2061,12 @@ var edaEsbuildExportName = (() => {
     };
   }
   function padTraceConnectionPoint(params, pad, current, neighbor) {
-    const target = distance(current, pad.point) > EPS ? current : neighbor;
-    const currentDistanceMm = distance(current, pad.point);
+    const target = distance3(current, pad.point) > EPS2 ? current : neighbor;
+    const currentDistanceMm = distance3(current, pad.point);
     return padTraceEndpointAtRadius(params, pad, target, padConnectionTrimRadiusMm(params, pad, currentDistanceMm));
   }
   function pointNearPadConnectionArea(params, point, pad) {
-    return distance(point, pad.point) <= padConnectionSearchRadiusMm(params, pad);
+    return distance3(point, pad.point) <= padConnectionSearchRadiusMm(params, pad);
   }
   function trimPadEndpointOverlap(points, params) {
     if (points.length < 2) {
@@ -1725,7 +2089,7 @@ var edaEsbuildExportName = (() => {
     const scanParams = scanParamsForOrientation(params, shape, orientation2);
     const sameSideChannel = sameSideLeadChannel(params, originalShape);
     const reserve = reserveForOrientation(sameSideChannel, orientation2);
-    const pitchMm = pitchOverrideMm && pitchOverrideMm > EPS ? pitchOverrideMm : edgeBalancedPitch(params, shape.bounds.height, count);
+    const pitchMm = pitchOverrideMm && pitchOverrideMm > EPS2 ? pitchOverrideMm : edgeBalancedPitch(params, shape.bounds.height, count);
     const inset = edgeBalancedInset(params, pitchMm);
     const keepouts = scanParams.startPad || scanParams.endPad ? padKeepouts(scanParams, shape, pitchMm + centerlineClearanceMm(scanParams)) : [];
     const rows = scanRows(shape, count, inset, reserve, pitchOverrideMm, keepouts);
@@ -1738,7 +2102,8 @@ var edaEsbuildExportName = (() => {
     scanPath.push(...continuousPath);
     const routedPoints = clampPathToShape(simplifyPath(scanPath).map((point) => fromScanPoint(point, orientation2)), originalShape);
     const padTrimmedPoints = params.freeRouteEndpoints ? routedPoints : trimPadEndpointOverlap(routedPoints, params);
-    const roundedPoints = roundedSerpentinePath(padTrimmedPoints, params, originalShape, pitchMm);
+    const separatedPoints = separateSerpentinePadCopper(padTrimmedPoints, params);
+    const roundedPoints = roundedSerpentinePath(simplifyPath(separatedPoints), params, originalShape, pitchMm);
     return {
       points: clampPathToShape(roundedPoints, originalShape),
       rowCount: rows.length,
@@ -1776,7 +2141,7 @@ var edaEsbuildExportName = (() => {
     for (let index = 1; index < points.length; index += 1) {
       const start = points[index - 1];
       const end = points[index];
-      if (distance(start, end) > EPS) {
+      if (distance3(start, end) > EPS2) {
         segments.push({ start, end, layer, role });
       }
     }
@@ -1793,7 +2158,7 @@ var edaEsbuildExportName = (() => {
     return angle >= 0 ? angle : angle + Math.PI * 2;
   }
   function halfAngleForChord(chordMm, radiusMm) {
-    return Math.asin(Math.min(0.95, chordMm / Math.max(radiusMm * 2, EPS)));
+    return Math.asin(Math.min(0.95, chordMm / Math.max(radiusMm * 2, EPS2)));
   }
   function clockwiseDeltaRad(from, to) {
     return (to - from + Math.PI * 2) % (Math.PI * 2);
@@ -1803,7 +2168,7 @@ var edaEsbuildExportName = (() => {
   }
   function appendArcPoints(points, center, radiusMm, startAngleRad, endAngleRad, clockwise) {
     const delta = clockwise ? clockwiseDeltaRad(startAngleRad, endAngleRad) : counterClockwiseDeltaRad(startAngleRad, endAngleRad);
-    const maxStepRad = Math.PI / 40;
+    const maxStepRad = Math.min(Math.PI / 40, 2 * Math.acos(Math.max(-1, 1 - 1e-4 / Math.max(radiusMm, 1e-4))));
     const steps = Math.max(8, Math.ceil(delta / maxStepRad));
     for (let step = 1; step <= steps; step += 1) {
       const ratio = step / steps;
@@ -1812,7 +2177,7 @@ var edaEsbuildExportName = (() => {
     }
   }
   function appendChordSemicircleBridge(points, start, end, bulgeToward) {
-    const chordLengthMm = distance(start, end);
+    const chordLengthMm = distance3(start, end);
     if (chordLengthMm <= 1e-3) {
       addPathPoint(points, end);
       return;
@@ -1830,7 +2195,8 @@ var edaEsbuildExportName = (() => {
     if ((bulgeToward.x - bridgeCenter.x) * normal.x + (bulgeToward.y - bridgeCenter.y) * normal.y < 0) {
       normal = { x: -normal.x, y: -normal.y };
     }
-    const steps = Math.max(8, Math.ceil(Math.PI / (Math.PI / 40)));
+    const maxStepRad = Math.min(Math.PI / 40, 2 * Math.acos(Math.max(-1, 1 - 1e-4 / Math.max(radiusMm, 1e-4))));
+    const steps = Math.max(8, Math.ceil(Math.PI / maxStepRad));
     for (let step = 1; step <= steps; step += 1) {
       const angle = Math.PI - Math.PI * (step / steps);
       addPathPoint(points, {
@@ -1854,14 +2220,14 @@ var edaEsbuildExportName = (() => {
         const ex = end.x - start.x;
         const ey = end.y - start.y;
         const denominator = dx * ey - dy * ex;
-        if (Math.abs(denominator) <= EPS) {
+        if (Math.abs(denominator) <= EPS2) {
           continue;
         }
         const qx = start.x - center.x;
         const qy = start.y - center.y;
         const t2 = (qx * ey - qy * ex) / denominator;
         const u = (qx * dy - qy * dx) / denominator;
-        if (t2 > EPS && u >= -EPS && u <= 1 + EPS) {
+        if (t2 > EPS2 && u >= -EPS2 && u <= 1 + EPS2) {
           nearest = Math.min(nearest, t2 * Math.hypot(dx, dy));
         }
       }
@@ -1881,10 +2247,12 @@ var edaEsbuildExportName = (() => {
     const endSide = nearestSide(shape.bounds, params.endPoint);
     return startSide === endSide ? startSide : pairedPadEntrySide(params, shape.bounds);
   }
-  function circularLocalFrame(center, entrySide) {
+  function circularLocalFrame(center, entrySide, normal) {
     const toLocal = (point) => {
       const dx = point.x - center.x;
       const dy = point.y - center.y;
+      if (normal)
+        return { x: dx * normal.y - dy * normal.x, y: dx * normal.x + dy * normal.y };
       switch (entrySide) {
         case "top":
           return { x: -dx, y: -dy };
@@ -1898,6 +2266,8 @@ var edaEsbuildExportName = (() => {
       }
     };
     const fromLocal = (point) => {
+      if (normal)
+        return { x: center.x + point.x * normal.y + point.y * normal.x, y: center.y - point.x * normal.x + point.y * normal.y };
       switch (entrySide) {
         case "top":
           return { x: center.x - point.x, y: center.y - point.y };
@@ -1916,7 +2286,7 @@ var edaEsbuildExportName = (() => {
     return circularLocalEndpointAtGap(sideSign, vertical, radiusMm, halfGapMm);
   }
   function circularLocalEndpointAtGap(sideSign, vertical, radiusMm, halfGapMm) {
-    const safeHalfGapMm = Math.min(Math.max(0, halfGapMm), Math.max(0, radiusMm - EPS));
+    const safeHalfGapMm = Math.min(Math.max(0, halfGapMm), Math.max(0, radiusMm - EPS2));
     const y = Math.sqrt(Math.max(0, radiusMm * radiusMm - safeHalfGapMm * safeHalfGapMm));
     return {
       x: sideSign * safeHalfGapMm,
@@ -1950,14 +2320,36 @@ var edaEsbuildExportName = (() => {
     const shape = params.areaShape ?? rectToAreaShape(params.area);
     const inset = routingInset(params);
     const center = { x: shape.bounds.centerX, y: shape.bounds.centerY };
-    const outerRadiusMm = circularOuterRadius(shape, center, inset);
+    let outerRadiusMm = circularOuterRadius(shape, center, inset);
     const pitchMm = option.pitchMm;
     const spacingMm = option.spacingMm;
     if (outerRadiusMm <= params.lineWidthMm || pitchMm <= params.lineWidthMm) {
       throw new Error("heater.error.noSpacingSolution");
     }
+    let entryNormal;
+    if (params.customPadPositions && nearestSide(shape.bounds, params.startPoint) === nearestSide(shape.bounds, params.endPoint)) {
+      const startDirection = normalizedVector(center, params.startPoint);
+      const endDirection = normalizedVector(center, params.endPoint);
+      if (startDirection && endDirection)
+        entryNormal = normalizedVector({ x: 0, y: 0 }, { x: startDirection.x + endDirection.x, y: startDirection.y + endDirection.y });
+    }
+    const frame = circularLocalFrame(center, circularEntrySide(params, shape), entryNormal);
+    const localStart = frame.toLocal(params.startPoint);
+    const localEnd = frame.toLocal(params.endPoint);
+    if (params.customPadPositions && Math.abs(localStart.x) + Math.abs(localEnd.x) < EPS2)
+      throw new Error("heater.error.noSpacingSolution");
+    if (params.customPadPositions) {
+      for (const pad of [params.startPad, params.endPad]) {
+        if (pad)
+          outerRadiusMm = Math.min(outerRadiusMm, distance3(center, pad.point) - padOuterRadius(pad) - params.minSpacingMm - params.lineWidthMm / 2);
+      }
+    }
     const centerlineGapMm = Math.max(pitchMm, params.lineWidthMm);
-    const halfGapMm = centerlineGapMm / 2;
+    const ntcRadiusMm = Math.max(0, ...(params.ntcKeepouts ?? []).map((ntc) => {
+      const expansion = ntc.clearanceMm + params.minSpacingMm + params.lineWidthMm / 2;
+      return Math.hypot(Math.abs(ntc.center.x - center.x) + ntc.widthMm / 2 + expansion, Math.abs(ntc.center.y - center.y) + ntc.heightMm / 2 + expansion) + 0.05;
+    }));
+    const halfGapMm = Math.max(centerlineGapMm / 2, ntcRadiusMm);
     const centerTurnRadiusMm = halfGapMm;
     const sideRingCount = Math.floor((outerRadiusMm - centerTurnRadiusMm) / pitchMm);
     const radiusCount = sideRingCount;
@@ -1969,15 +2361,12 @@ var edaEsbuildExportName = (() => {
       (_, index) => centerTurnRadiusMm + pitchMm * (radiusCount - index)
     );
     const innerSideRadius = radii[radii.length - 1];
-    if (innerSideRadius - centerTurnRadiusMm < pitchMm - EPS) {
+    if (innerSideRadius - centerTurnRadiusMm < pitchMm - EPS2) {
       throw new Error("heater.error.noSpacingSolution");
     }
-    const frame = circularLocalFrame(center, circularEntrySide(params, shape));
-    const localStart = frame.toLocal(params.startPoint);
-    const localEnd = frame.toLocal(params.endPoint);
     const startSide = localStart.x <= localEnd.x ? -1 : 1;
-    const outerStartHalfGapMm = Math.min(Math.abs(localStart.x), Math.max(0, radii[0] - EPS));
-    const outerEndHalfGapMm = Math.min(Math.abs(localEnd.x), Math.max(0, radii[0] - EPS));
+    const outerStartHalfGapMm = Math.min(Math.abs(localStart.x), Math.max(0, radii[0] - EPS2));
+    const outerEndHalfGapMm = Math.min(Math.abs(localEnd.x), Math.max(0, radii[0] - EPS2));
     const localPoints = [];
     let side = startSide;
     let vertical = "bottom";
@@ -2013,6 +2402,9 @@ var edaEsbuildExportName = (() => {
     appendCircularSideArcWithGaps(localPoints, radii[0], side, vertical, "bottom", halfGapMm, outerEndHalfGapMm);
     addPathPoint(localPoints, localEnd);
     const points = localPoints.map((point) => frame.fromLocal(point));
+    if (!segmentInsideShape(shape, points[0], points[1]) || !segmentInsideShape(shape, points[points.length - 2], points[points.length - 1])) {
+      throw new Error("heater.error.noSpacingSolution");
+    }
     if (points.length < 4) {
       throw new Error("heater.error.noSpacingSolution");
     }
@@ -2031,7 +2423,7 @@ var edaEsbuildExportName = (() => {
     const singleLayerLeadLengthMm = leadSegmentsForMetrics.reduce((sum, segment) => sum + segmentLength(segment), 0);
     const singleLayerLengthMm = singleLayerHeaterLengthMm + singleLayerLeadLengthMm;
     const totalLengthMm = singleLayerLengthMm * (params.doubleLayer ? 2 : 1);
-    const areaMm2 = Math.max(heatingAreaMm2(shape), EPS);
+    const areaMm2 = Math.max(heatingAreaMm2(shape), EPS2);
     const targetResistanceOhm = targetSingleLayerResistance(params);
     const sopRatio = lineLengthRatio(targetResistanceOhm, params.materialThicknessMm, params.materialResistivity);
     const theoreticalLengthMm = targetLineLength(sopRatio, params.lineWidthMm, params.groupCount);
@@ -2067,7 +2459,7 @@ var edaEsbuildExportName = (() => {
   function buildRouteForPlan(params, option) {
     const shape = params.areaShape ?? rectToAreaShape(params.area);
     const path = buildScanPath(params, option.orientation, option.count, option.pitchMm);
-    if (path.spacingMm + EPS < minimumWireSpacingMm(params)) {
+    if (path.spacingMm + EPS2 < minimumWireSpacingMm(params)) {
       throw new Error("heater.error.noSpacingSolution");
     }
     const heaterTop = pointsToSegments(path.points, "top", "heater");
@@ -2085,9 +2477,9 @@ var edaEsbuildExportName = (() => {
       estimatedPowerW: estimated.power,
       powerErrorRatio: (estimated.power - params.targetPowerW) / params.targetPowerW,
       leadLengthMm: 0,
-      valid: path.spacingMm > EPS
+      valid: path.spacingMm > EPS2
     };
-    return {
+    const route = {
       segments,
       topLayerSegments,
       bottomLayerSegments,
@@ -2095,11 +2487,13 @@ var edaEsbuildExportName = (() => {
       spacingOption,
       warnings: params.cornerStyle === "arc" ? ["heater.warning.arcApproximation"] : []
     };
+    assertSerpentinePadClearance(params, route);
+    return route;
   }
   function buildCircularAreaRoute(params, option) {
     const shape = params.areaShape ?? rectToAreaShape(params.area);
     const path = buildCircularAreaPath(params, option);
-    if (path.spacingMm + EPS < minimumWireSpacingMm(params)) {
+    if (path.spacingMm + EPS2 < minimumWireSpacingMm(params)) {
       throw new Error("heater.error.noSpacingSolution");
     }
     const heaterTop = pointsToSegments(path.points, "top", "heater").map((segment) => ({
@@ -2121,7 +2515,7 @@ var edaEsbuildExportName = (() => {
       estimatedPowerW: estimated.power,
       powerErrorRatio: (estimated.power - params.targetPowerW) / params.targetPowerW,
       leadLengthMm: 0,
-      valid: path.spacingMm > EPS
+      valid: path.spacingMm > EPS2
     };
     return {
       segments,
@@ -2152,6 +2546,9 @@ var edaEsbuildExportName = (() => {
     return 2;
   }
   function gridExpansionPadOuterRadius(pad) {
+    if (pad?.isExisting) {
+      return (pad.keepoutDiameterMm ?? gridExpansionPadDiameter(pad)) / 2;
+    }
     const diameterMm = gridExpansionPadDiameter(pad);
     const ringLineWidthMm = diameterMm < NARROW_PAD_DIAMETER_THRESHOLD_MM ? NARROW_PAD_RING_LINE_WIDTH_MM : PAD_RING_LINE_WIDTH_MM;
     return Math.max(gridExpansionRoutingPadDiameter() / 2, diameterMm / 2 + ringLineWidthMm);
@@ -2186,10 +2583,10 @@ var edaEsbuildExportName = (() => {
       }
       const edgeX = (bounds.width - (cols - 1) * pitchMm - candidateLineWidthMm) / 2;
       const edgeY = (bounds.height - (rows - 1) * pitchMm - candidateLineWidthMm) / 2;
-      if (edgeX + EPS < minEdgeClearanceMm || edgeY + EPS < minEdgeClearanceMm || Math.abs(edgeX - edgeY) > 1e-3) {
+      if (edgeX + EPS2 < minEdgeClearanceMm || edgeY + EPS2 < minEdgeClearanceMm || Math.abs(edgeX - edgeY) > 1e-3) {
         return;
       }
-      const score = Math.abs(pitchMm - desiredPitchMm) / Math.max(desiredPitchMm, EPS) + Math.abs(candidateLineWidthMm - lineWidthMm) / Math.max(lineWidthMm, EPS) * 0.25 - cols * rows * 1e-6;
+      const score = Math.abs(pitchMm - desiredPitchMm) / Math.max(desiredPitchMm, EPS2) + Math.abs(candidateLineWidthMm - lineWidthMm) / Math.max(lineWidthMm, EPS2) * 0.25 - cols * rows * 1e-6;
       const candidateHasEvenRows = rows % 2 === 0;
       const bestHasEvenRows = best ? best.rows % 2 === 0 : false;
       if (!best || candidateHasEvenRows && !bestHasEvenRows || candidateHasEvenRows === bestHasEvenRows && score < best.score) {
@@ -2233,14 +2630,14 @@ var edaEsbuildExportName = (() => {
     const targetResistanceOhm = targetSingleLayerResistance(params);
     const thicknessMm = params.materialThicknessMm;
     const groupCount = Math.max(1, params.groupCount);
-    if (usableAreaMm2 <= EPS || targetResistanceOhm <= EPS || thicknessMm <= EPS || params.materialResistivity <= EPS) {
+    if (usableAreaMm2 <= EPS2 || targetResistanceOhm <= EPS2 || thicknessMm <= EPS2 || params.materialResistivity <= EPS2) {
       throw new Error("heater.error.noSpacingSolution");
     }
     const k = usableAreaMm2 * params.materialResistivity / (1e3 * targetResistanceOhm * thicknessMm * groupCount);
     let traceWidthMm;
     let spacingMm;
     const resolvedFixedSpacingMm = fixedSpacingMm ?? ((params.lineWidthMode ?? "auto") === "fixed" && params.spacingMode !== "manual" ? void 0 : params.manualSpacingMm);
-    if (resolvedFixedSpacingMm !== void 0 && resolvedFixedSpacingMm > EPS) {
+    if (resolvedFixedSpacingMm !== void 0 && resolvedFixedSpacingMm > EPS2) {
       spacingMm = resolvedFixedSpacingMm;
       const discriminant = spacingMm * spacingMm + 4 * k;
       if (discriminant < 0) {
@@ -2249,7 +2646,7 @@ var edaEsbuildExportName = (() => {
       traceWidthMm = (-spacingMm + Math.sqrt(discriminant)) / 2;
     } else {
       traceWidthMm = selectedLineWidthMm(params);
-      spacingMm = k / Math.max(traceWidthMm, EPS) - traceWidthMm;
+      spacingMm = k / Math.max(traceWidthMm, EPS2) - traceWidthMm;
     }
     let pitchMm = traceWidthMm + spacingMm;
     const balancedLayout = edgeBalancedGridExpansionLayout(
@@ -2257,7 +2654,7 @@ var edaEsbuildExportName = (() => {
       traceWidthMm,
       spacingMm,
       marginMm,
-      resolvedFixedSpacingMm !== void 0 && resolvedFixedSpacingMm > EPS
+      resolvedFixedSpacingMm !== void 0 && resolvedFixedSpacingMm > EPS2
     );
     if (!balancedLayout) {
       throw new Error("heater.error.noSpacingSolution");
@@ -2265,7 +2662,7 @@ var edaEsbuildExportName = (() => {
     traceWidthMm = balancedLayout.lineWidthMm;
     spacingMm = balancedLayout.spacingMm;
     pitchMm = balancedLayout.pitchMm;
-    const theoreticalLengthMm = usableAreaMm2 / Math.max(pitchMm, EPS);
+    const theoreticalLengthMm = usableAreaMm2 / Math.max(pitchMm, EPS2);
     if (traceWidthMm < 0.25 || spacingMm < 0.25 || theoreticalLengthMm > 5e4 || pitchMm < 0.2 || !Number.isFinite(traceWidthMm) || !Number.isFinite(spacingMm) || !Number.isFinite(theoreticalLengthMm)) {
       throw new Error("heater.error.noSpacingSolution");
     }
@@ -2273,7 +2670,8 @@ var edaEsbuildExportName = (() => {
       traceWidthMm,
       spacingMm,
       pitchMm,
-      theoreticalLengthMm
+      theoreticalLengthMm,
+      edgeClearanceMm: balancedLayout.edgeClearanceMm
     };
   }
   function gridCellKey(cell) {
@@ -2821,7 +3219,7 @@ var edaEsbuildExportName = (() => {
             blocked[r][c] = true;
             continue;
           }
-          if (distance(point, padPoint) >= clearanceMm) {
+          if (distance3(point, padPoint) >= clearanceMm) {
             continue;
           }
           const relX = point.x - padPoint.x;
@@ -2870,7 +3268,7 @@ var edaEsbuildExportName = (() => {
           if (perpendicular > pitchMm * 1.5) {
             continue;
           }
-          const distanceMm = distance(point, target);
+          const distanceMm = distance3(point, target);
           if (!best || distanceMm < best.distanceMm) {
             best = { cell: { c, r }, distanceMm };
           }
@@ -2882,6 +3280,18 @@ var edaEsbuildExportName = (() => {
     const end = findExitGridPoint(params.endPoint, params.endPad, endDir);
     if (!start || !end) {
       throw new Error("heater.error.noSpacingSolution");
+    }
+    for (const [padPoint, cell, pad, dir] of [
+      [params.startPoint, start, params.startPad, startDir],
+      [params.endPoint, end, params.endPad, endDir]
+    ]) {
+      const contact = { x: padPoint.x + dir.x * gridExpansionPadContactOffset(pad, params), y: padPoint.y + dir.y * gridExpansionPadContactOffset(pad, params) };
+      for (let r = 0; r < rows; r += 1) {
+        for (let c = 0; c < cols; c += 1) {
+          if (pointToSegmentDistance(gridToPoint({ c, r }), contact, gridToPoint(cell)) < pitchMm - EPS2)
+            blocked[r][c] = true;
+        }
+      }
     }
     blocked[start.r][start.c] = false;
     blocked[end.r][end.c] = false;
@@ -2895,7 +3305,8 @@ var edaEsbuildExportName = (() => {
     const visited = /* @__PURE__ */ new Set([gridCellKey(start)]);
     let path;
     let pathStrategy = "bfs-inflation";
-    const combPath = buildColumnCombGridPath(blocked, start, end);
+    const candidateCombPath = buildColumnCombGridPath(blocked, start, end);
+    const combPath = candidateCombPath && new Set(candidateCombPath.map(gridCellKey)).size === candidateCombPath.length && candidateCombPath.every((cell, index) => !blocked[cell.r][cell.c] && (index === 0 || adjacentGridCells(candidateCombPath[index - 1], cell))) ? candidateCombPath : void 0;
     if (combPath) {
       path = combPath;
       pathStrategy = "dual-band-grid-inflation";
@@ -3027,8 +3438,12 @@ var edaEsbuildExportName = (() => {
         if (projection < gridExpansionPadContactOffset(pad, params)) {
           return;
         }
-        const attachDistanceMm = distance(exit, candidate);
+        const attachDistanceMm = distance3(exit, candidate);
         if (attachDistanceMm > maxAttachDistanceMm) {
+          return;
+        }
+        const retained = side === "start" ? [candidate, ...pathPoints2.slice(segmentIndex + 1)] : [...pathPoints2.slice(0, segmentIndex + 1), candidate];
+        if (!segmentInsideShape(shape, exit, candidate) || pathBlockedByOccupied([exit, candidate], occupiedSegments(retained), params, [candidate])) {
           return;
         }
         const orderPenalty = side === "start" ? segmentIndex * pitchMm * 0.05 : (pathPoints2.length - segmentIndex) * pitchMm * 0.05;
@@ -3075,21 +3490,18 @@ var edaEsbuildExportName = (() => {
       spacingMm: Math.max(0, pitchMm - params.lineWidthMm)
     };
   }
-  function buildGridExpansionRoute(params, fixedSpacingMm) {
-    const sizing = gridExpansionSizing(
-      params,
-      fixedSpacingMm ?? (params.spacingMode === "manual" ? params.manualSpacingMm : void 0)
-    );
-    const routingParams = normalizeRoutingParams({
+  function buildGridExpansionRouteForSizing(params, sizing) {
+    const routingParams = normalizeRoutingParams(withNtcRoutingHole({
       ...params,
+      marginMm: sizing.routingMarginMm ?? params.marginMm,
       lineWidthMode: "fixed",
       lineWidthMm: sizing.traceWidthMm,
       manualSpacingMm: sizing.spacingMm,
       spacingMode: "manual"
-    });
+    }, sizing.traceWidthMm, sizing.pitchMm / 2));
     const targetPitchMm = sizing.pitchMm;
     const path = buildGridExpansionPath(routingParams, targetPitchMm);
-    if (path.spacingMm + EPS < 0.25) {
+    if (path.spacingMm + EPS2 < 0.25) {
       throw new Error("heater.error.noSpacingSolution");
     }
     const shape = routingParams.areaShape ?? rectToAreaShape(routingParams.area);
@@ -3121,6 +3533,86 @@ var edaEsbuildExportName = (() => {
       warnings: option.warnings
     };
   }
+  function buildGridExpansionRoute(params, fixedSpacingMm) {
+    const spacing = fixedSpacingMm ?? (params.spacingMode === "manual" ? params.manualSpacingMm : void 0);
+    const initialSizing = gridExpansionSizing(params, spacing);
+    const initial = buildGridExpansionRouteForSizing(params, initialSizing);
+    if (!params.customPadPositions && !params.useNtcKeepouts) {
+      return initial;
+    }
+    let initialValid = true;
+    try {
+      assertRouteClearance(initial.segments, initial.metrics.actualLineWidthMm, initial.metrics.wireSpacingMm);
+      assertNtcClearance(params, initial);
+      assertGridPlacementInvariants(params, initial);
+    } catch {
+      initialValid = false;
+    }
+    if (params.lineWidthMode === "fixed" && spacing !== void 0 || initialValid && Math.abs(initial.spacingOption.powerErrorRatio) <= 0.01) {
+      return initial;
+    }
+    const key = (sizing) => `${sizing.traceWidthMm.toFixed(8)}:${sizing.pitchMm.toFixed(8)}:${sizing.edgeClearanceMm.toFixed(8)}`;
+    const candidates = /* @__PURE__ */ new Map();
+    const boardBounds = params.areaShape.bounds;
+    const maxExtraMargin = Math.min(boardBounds.width, boardBounds.height) / 8;
+    for (let index = -32; index <= 32; index += 1) {
+      for (let marginStep = 0; marginStep <= 6; marginStep += 1) {
+        try {
+          const routingMarginMm = params.marginMm + maxExtraMargin * marginStep / 6;
+          const sizing = gridExpansionSizing({ ...params, marginMm: routingMarginMm, targetPowerW: params.targetPowerW * 2 ** (index / 16) }, spacing);
+          sizing.routingMarginMm = routingMarginMm;
+          candidates.set(key(sizing), sizing);
+        } catch {
+        }
+      }
+    }
+    candidates.delete(key(initialSizing));
+    const measured = [{ sizing: initialSizing, route: initial }];
+    const evaluated = /* @__PURE__ */ new Set([key(initialSizing)]);
+    const shape = params.areaShape ?? rectToAreaShape(params.area);
+    const padSize = gridExpansionPadSizeMm(params);
+    const usableArea = (shape.bounds.width - 2 * params.marginMm) * (shape.bounds.height - 2 * params.marginMm) - 2 * padSize ** 2;
+    const initialK = usableArea * params.materialResistivity / (1e3 * targetSingleLayerResistance(params) * params.materialThicknessMm * Math.max(1, params.groupCount));
+    const refine = (sizing, route) => {
+      try {
+        const correctedK = sizing.traceWidthMm * sizing.pitchMm * params.targetPowerW / route.spacingOption.estimatedPowerW;
+        const next = gridExpansionSizing({ ...params, targetPowerW: params.targetPowerW * correctedK / initialK }, spacing);
+        if (!evaluated.has(key(next)))
+          candidates.set(key(next), next);
+      } catch {
+      }
+    };
+    refine(initialSizing, initial);
+    let best = initialValid ? initial : void 0;
+    for (let attempt = 0; attempt < 8 && candidates.size > 0; attempt += 1) {
+      const prediction = (sizing2) => {
+        const nearest = measured.reduce((a, b) => Math.abs(Math.log(a.sizing.pitchMm / sizing2.pitchMm)) < Math.abs(Math.log(b.sizing.pitchMm / sizing2.pitchMm)) ? a : b);
+        return nearest.route.spacingOption.estimatedPowerW * sizing2.traceWidthMm / nearest.sizing.traceWidthMm * sizing2.pitchMm / nearest.sizing.pitchMm * ((boardBounds.width - 2 * nearest.sizing.edgeClearanceMm) * (boardBounds.height - 2 * nearest.sizing.edgeClearanceMm)) / ((boardBounds.width - 2 * sizing2.edgeClearanceMm) * (boardBounds.height - 2 * sizing2.edgeClearanceMm));
+      };
+      const sizing = [...candidates.values()].sort((a, b) => Math.abs(prediction(a) - params.targetPowerW) - Math.abs(prediction(b) - params.targetPowerW))[0];
+      candidates.delete(key(sizing));
+      evaluated.add(key(sizing));
+      try {
+        const route = buildGridExpansionRouteForSizing(params, sizing);
+        assertRouteClearance(route.segments, route.metrics.actualLineWidthMm, route.metrics.wireSpacingMm);
+        assertNtcClearance(params, route);
+        assertGridPlacementInvariants(params, route);
+        measured.push({ sizing, route });
+        refine(sizing, route);
+        if (!best || Math.abs(route.spacingOption.powerErrorRatio) < Math.abs(best.spacingOption.powerErrorRatio)) {
+          best = route;
+        }
+        if (Math.abs(best.spacingOption.powerErrorRatio) <= 0.01) {
+          break;
+        }
+      } catch {
+      }
+    }
+    if (!best) {
+      throw new Error("heater.error.noSpacingSolution");
+    }
+    return best;
+  }
   function resistancePriorityRouteScore(params, route, materialIndex = 0) {
     const shape = params.areaShape ?? rectToAreaShape(params.area);
     const coverage = analyzeRouteCoverage(shape, route.topLayerSegments, route.metrics.actualLineWidthMm, route.metrics.wireSpacingMm);
@@ -3130,8 +3622,8 @@ var edaEsbuildExportName = (() => {
     const resistanceScore = Math.max(0, 1 - errorRatio / 0.15);
     const blankScore = Math.max(0, 1 - coverage.blankRatio);
     const spacingLimit = maxSpacingMm(params);
-    const spacingScore = route.metrics.wireSpacingMm <= spacingLimit ? 1 : Math.max(0, 1 - (route.metrics.wireSpacingMm - spacingLimit) / Math.max(spacingLimit, EPS));
-    const currentDensity = params.voltageV / Math.max(route.spacingOption.estimatedResistanceOhm, EPS) / Math.max(route.metrics.actualLineWidthMm * params.materialThicknessMm, EPS);
+    const spacingScore = route.metrics.wireSpacingMm <= spacingLimit ? 1 : Math.max(0, 1 - (route.metrics.wireSpacingMm - spacingLimit) / Math.max(spacingLimit, EPS2));
+    const currentDensity = params.voltageV / Math.max(route.spacingOption.estimatedResistanceOhm, EPS2) / Math.max(route.metrics.actualLineWidthMm * params.materialThicknessMm, EPS2);
     const currentDensityScore = Math.max(0, 1 - Math.max(0, currentDensity - 20) / 20);
     const materialScore = Math.max(0, 1 - materialIndex * 0.03);
     const score = coverageScore * 0.28 + edgeCoverageScore * 0.16 + resistanceScore * 0.22 + coverage.uniformity * 0.14 + blankScore * 0.1 + spacingScore * 0.06 + currentDensityScore * 0.03 + materialScore * 0.01;
@@ -3164,9 +3656,10 @@ var edaEsbuildExportName = (() => {
     const mode = params.optimizationMode ?? "resistance";
     return mode === "resistance" || mode === "power" || mode === "area";
   }
-  function evaluateTraceShapeMode(params, mode) {
+  function evaluateTraceShapeMode(input2, mode) {
+    const params = withoutInactiveNtcKeepouts(input2);
     if (mode === "circular") {
-      const option = estimateCircularAreaOption(normalizeRoutingParams({ ...params, traceShapeMode: mode }));
+      const option = estimateCircularAreaOption(normalizeRoutingParams({ ...params, traceShapeMode: mode }), true);
       return {
         mode,
         available: Boolean(option),
@@ -3212,7 +3705,7 @@ var edaEsbuildExportName = (() => {
         spacingMm: manualSpacingMm,
         pitchMm: routingParams.lineWidthMm + manualSpacingMm,
         valid: true,
-        warnings: ["heater.warning.arcApproximation"]
+        warnings: option2.warnings
       });
       route2.warnings = [.../* @__PURE__ */ new Set([...route2.warnings, ...route2.spacingOption.warnings])];
       return route2;
@@ -3253,7 +3746,8 @@ var edaEsbuildExportName = (() => {
     route.warnings = [.../* @__PURE__ */ new Set([...route.warnings, ...option.warnings])];
     return route;
   }
-  function prepareHeaterRouteParams(params) {
+  function prepareHeaterRouteParams(input2) {
+    const params = withoutInactiveNtcKeepouts(input2);
     if (params.traceShapeMode === "gridExpansion") {
       const shape = params.areaShape ?? rectToAreaShape(params.area);
       return {
@@ -3264,7 +3758,7 @@ var edaEsbuildExportName = (() => {
     }
     return normalizeRoutingParams(params);
   }
-  function generateHeaterRoute(params) {
+  function generateHeaterRouteCore(params) {
     resetAStarProfileStats();
     try {
       if (params.traceShapeMode === "gridExpansion") {
@@ -3334,6 +3828,20 @@ var edaEsbuildExportName = (() => {
     } finally {
       logAStarProfileStats("generateHeaterRoute");
     }
+  }
+  function generateHeaterRoute(input2) {
+    const params = withoutInactiveNtcKeepouts(input2);
+    const errors = placementIssues(params);
+    if (errors.length > 0) {
+      throw new Error(errors[0]);
+    }
+    const routingParams = params.traceShapeMode === "gridExpansion" || params.traceShapeMode === "circular" ? params : withNtcRoutingHole(params);
+    const route = generateHeaterRouteCore(routingParams);
+    assertRouteClearance(route.segments, route.metrics.actualLineWidthMm, route.metrics.wireSpacingMm);
+    assertSerpentinePadClearance(params, route);
+    assertNtcClearance(params, route);
+    assertGridPlacementInvariants(params, route);
+    return route;
   }
 
   // src/autoBoard.ts
@@ -3545,7 +4053,7 @@ var edaEsbuildExportName = (() => {
         };
     }
   }
-  function distance2(a, b) {
+  function distance4(a, b) {
     return Math.hypot(a.x - b.x, a.y - b.y);
   }
   function routePointsFromSegments(segments) {
@@ -3562,7 +4070,7 @@ var edaEsbuildExportName = (() => {
   function pathLength2(points) {
     let total = 0;
     for (let index = 1; index < points.length; index += 1) {
-      total += distance2(points[index - 1], points[index]);
+      total += distance4(points[index - 1], points[index]);
     }
     return total;
   }
@@ -3571,7 +4079,7 @@ var edaEsbuildExportName = (() => {
     for (let index = 1; index < points.length; index += 1) {
       const start = points[index - 1];
       const end = points[index];
-      const segmentLengthMm = distance2(start, end);
+      const segmentLengthMm = distance4(start, end);
       if (segmentLengthMm <= 1e-3) {
         continue;
       }
@@ -3610,7 +4118,7 @@ var edaEsbuildExportName = (() => {
     for (let index = 1; index < points.length; index += 1) {
       const start = points[index - 1];
       const end = points[index];
-      const segmentLengthMm = distance2(start, end);
+      const segmentLengthMm = distance4(start, end);
       const segmentStartMm = travelledMm;
       const segmentEndMm = travelledMm + segmentLengthMm;
       travelledMm = segmentEndMm;
@@ -3656,7 +4164,7 @@ var edaEsbuildExportName = (() => {
         if (end.distanceMm - start.distanceMm < minSeparationMm) {
           continue;
         }
-        const score = distance2(start.point, startPad.anchor.point) + distance2(end.point, endPad.anchor.point) + Math.abs(start.distanceMm / totalLengthMm - 0.18) * params.lineWidthMm * 2 + Math.abs(end.distanceMm / totalLengthMm - 0.82) * params.lineWidthMm * 2;
+        const score = distance4(start.point, startPad.anchor.point) + distance4(end.point, endPad.anchor.point) + Math.abs(start.distanceMm / totalLengthMm - 0.18) * params.lineWidthMm * 2 + Math.abs(end.distanceMm / totalLengthMm - 0.82) * params.lineWidthMm * 2;
         if (!best || score < best.score) {
           best = {
             startDistanceMm: start.distanceMm,
@@ -3668,12 +4176,12 @@ var edaEsbuildExportName = (() => {
     }
     return best;
   }
-  function segmentsFromPoints(points, template) {
+  function segmentsFromPoints2(points, template) {
     const layer = template[0]?.layer ?? "top";
     const role = template[0]?.role ?? "heater";
     const segments = [];
     for (let index = 1; index < points.length; index += 1) {
-      if (distance2(points[index - 1], points[index]) > 1e-3) {
+      if (distance4(points[index - 1], points[index]) > 1e-3) {
         segments.push({
           start: points[index - 1],
           end: points[index],
@@ -3705,7 +4213,7 @@ var edaEsbuildExportName = (() => {
       return route;
     }
     const slicedPoints = slicePathBetweenDistances(points, startDistanceMm, endDistanceMm);
-    const segments = segmentsFromPoints(slicedPoints, route.topLayerSegments);
+    const segments = segmentsFromPoints2(slicedPoints, route.topLayerSegments);
     const trimmedLengthMm = pathLength2(slicedPoints);
     startPad.anchor.point = slicedPoints[0];
     endPad.anchor.point = slicedPoints[slicedPoints.length - 1];
@@ -3846,6 +4354,7 @@ var edaEsbuildExportName = (() => {
       params.startPad = startPad.anchor;
       params.endPad = endPad.anchor;
     }
+    assertSerpentinePadClearance(params, route);
     const actualLineLengthMm = route.metrics.singleLayerLengthMm;
     const singleLayerResistanceOhm = resistanceFromGeometry(
       actualLineLengthMm,
@@ -4035,6 +4544,49 @@ var edaEsbuildExportName = (() => {
       throw new Error("heater.error.noSpacingSolution");
     }
     return best.plan;
+  }
+
+  // src/existingPadPower.ts
+  function fitExistingPadPower(input2, minWidth, maxWidth, initialWidth) {
+    if (!input2.customPadPositions || input2.traceShapeMode === "gridExpansion")
+      return void 0;
+    const evaluated = /* @__PURE__ */ new Set();
+    const samples = [];
+    let best;
+    let width = initialWidth;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      width = Math.round(Math.max(minWidth, Math.min(maxWidth, width)) * 1e4) / 1e4;
+      if (evaluated.has(width)) {
+        const seed = [minWidth, maxWidth, (minWidth + maxWidth) / 2, initialWidth / 2, initialWidth * 2].map((value) => Math.round(Math.max(minWidth, Math.min(maxWidth, value)) * 1e4) / 1e4).find((value) => !evaluated.has(value));
+        if (seed === void 0)
+          break;
+        width = seed;
+      }
+      evaluated.add(width);
+      try {
+        const params = { ...input2, lineWidthMode: "fixed", lineWidthMm: width, spacingMode: "auto", optimizationMode: "resistance" };
+        const route = generateHeaterRoute(params);
+        const powerError = calculateElectrical(params, route, params.ambientTemperatureC).powerErrorRatio;
+        const sample = { params, route, powerError };
+        samples.push(sample);
+        if (!best || Math.abs(powerError) < Math.abs(best.powerError))
+          best = sample;
+        if (Math.abs(powerError) <= 0.01)
+          return sample;
+        width /= 1 + powerError;
+        const below = samples.filter((value) => value.powerError < 0).sort((a, b) => b.powerError - a.powerError)[0];
+        const above = samples.filter((value) => value.powerError > 0).sort((a, b) => a.powerError - b.powerError)[0];
+        if (below && above) {
+          const low = Math.min(below.params.lineWidthMm, above.params.lineWidthMm);
+          const high = Math.max(below.params.lineWidthMm, above.params.lineWidthMm);
+          if (width <= low || width >= high)
+            width = (low + high) / 2;
+        }
+      } catch {
+        width = Math.max(minWidth, width / 2);
+      }
+    }
+    return best;
   }
 
   // src/units.ts
@@ -4729,15 +5281,19 @@ var edaEsbuildExportName = (() => {
   }
   async function readBoardOutlineAreaShape() {
     const [lines, arcs, polylines, regions] = await Promise.all([
-      readOptionalPrimitiveList(() => eda.pcb_PrimitiveLine.getAll(void 0, BOARD_OUTLINE_LINE_LAYER)),
-      readOptionalPrimitiveList(() => eda.pcb_PrimitiveArc.getAll(void 0, BOARD_OUTLINE_LINE_LAYER)),
-      readOptionalPrimitiveList(() => eda.pcb_PrimitivePolyline.getAll(void 0, BOARD_OUTLINE_LINE_LAYER)),
-      readOptionalPrimitiveList(() => eda.pcb_PrimitiveRegion.getAll(BOARD_OUTLINE_REGION_LAYER))
+      // Some clients bind filtered polygon getters to the unfiltered index.
+      // Read complete collections and apply the layer filter locally.
+      readOptionalPrimitiveList(() => eda.pcb_PrimitiveLine.getAll()),
+      readOptionalPrimitiveList(() => eda.pcb_PrimitiveArc.getAll()),
+      readOptionalPrimitiveList(() => eda.pcb_PrimitivePolyline.getAll()),
+      readOptionalPrimitiveList(() => eda.pcb_PrimitiveRegion.getAll())
     ]);
     const shapes = [];
     const lineSegments = [];
     await withReadContext("parse board outline segments failed", async () => {
       for (const primitive of [...lines, ...arcs]) {
+        if (primitive.getState_Layer?.() !== BOARD_OUTLINE_LINE_LAYER)
+          continue;
         lineSegments.push(lineSegmentFromPrimitive(primitive));
       }
     });
@@ -4747,6 +5303,8 @@ var edaEsbuildExportName = (() => {
     }
     await withReadContext("parse board outline polyline failed", async () => {
       for (const primitive of polylines) {
+        if (primitive.getState_Layer() !== BOARD_OUTLINE_LINE_LAYER)
+          continue;
         if (isGeneratedPadBoardOutlinePolyline(primitive)) {
           continue;
         }
@@ -4758,7 +5316,9 @@ var edaEsbuildExportName = (() => {
     });
     await withReadContext("parse board outline region failed", async () => {
       for (const primitive of regions) {
-        for (const source of normalizeComplexPolygonSource(primitive.getState_ComplexPolygon())) {
+        if (primitive.getState_Layer() !== BOARD_OUTLINE_REGION_LAYER)
+          continue;
+        for (const source of normalizeComplexPolygonSource(primitive.getState_ComplexPolygon().getSource())) {
           const ring = parsePolygonSource(source);
           if (ring.length >= 4) {
             shapes.push(areaShapeFromRing(ring, "selected"));
@@ -4805,6 +5365,166 @@ var edaEsbuildExportName = (() => {
   async function createRoundPads(pads, netName) {
     const ids = await Promise.all(pads.map((pad) => createRoundPad(pad, netName)));
     return ids.filter((id) => Boolean(id));
+  }
+
+  // src/pcb/regionBounds.ts
+  function regionSourceBounds(source) {
+    const points = [];
+    const number = (index) => {
+      const value = source[index];
+      if (typeof value !== "number" || !Number.isFinite(value))
+        throw new Error("heater.error.readKeepoutFailed");
+      return value;
+    };
+    if (source[0] === "R") {
+      const x = number(1);
+      const y = number(2);
+      const w = number(3);
+      const h = number(4);
+      const angle = number(5) * Math.PI / 180;
+      const center = { x: x + w / 2, y: y - h / 2 };
+      for (const dx of [-w / 2, w / 2]) {
+        for (const dy of [-h / 2, h / 2]) {
+          points.push({ x: center.x + dx * Math.cos(angle) - dy * Math.sin(angle), y: center.y + dx * Math.sin(angle) + dy * Math.cos(angle) });
+        }
+      }
+    } else if (source[0] === "CIRCLE") {
+      const x = number(1);
+      const y = number(2);
+      const radius = Math.abs(number(3));
+      points.push({ x: x - radius, y: y - radius }, { x: x + radius, y: y + radius });
+    } else {
+      let last;
+      for (let i = 0; i < source.length; ) {
+        const token = source[i];
+        if (token === "L" || token === "C") {
+          i += 1;
+        } else if (token === "ARC" || token === "CARC") {
+          if (!last)
+            throw new Error("heater.error.readKeepoutFailed");
+          const angle = number(i + 1) * Math.PI / 180;
+          const end = { x: number(i + 2), y: number(i + 3) };
+          const dx = end.x - last.x;
+          const dy = end.y - last.y;
+          if (Math.abs(angle) < 1e-10 || Math.abs(angle) >= 2 * Math.PI - 1e-10)
+            throw new Error("heater.error.readKeepoutFailed");
+          const factor = 1 / (2 * Math.tan(angle / 2));
+          const center = { x: (last.x + end.x) / 2 - dy * factor, y: (last.y + end.y) / 2 + dx * factor };
+          const radius = Math.hypot(last.x - center.x, last.y - center.y);
+          const startAngle = Math.atan2(last.y - center.y, last.x - center.x);
+          const positive = (value) => (value % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
+          for (let quadrant = 0; quadrant < 4; quadrant += 1) {
+            const a = quadrant * Math.PI / 2;
+            const sweep = angle > 0 ? positive(a - startAngle) : positive(startAngle - a);
+            if (sweep <= Math.abs(angle) + 1e-10)
+              points.push({ x: center.x + radius * Math.cos(a), y: center.y + radius * Math.sin(a) });
+          }
+          points.push(end);
+          last = end;
+          i += 4;
+        } else if (typeof token === "number") {
+          last = { x: number(i), y: number(i + 1) };
+          points.push(last);
+          i += 2;
+        } else {
+          throw new TypeError("heater.error.readKeepoutFailed");
+        }
+      }
+    }
+    if (points.length < 2)
+      throw new Error("heater.error.readKeepoutFailed");
+    const xs = points.map((point) => pcbUnitToMm(point.x));
+    const ys = points.map((point) => pcbUnitToMm(point.y));
+    const bounds = { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+      throw new Error("heater.error.readKeepoutFailed");
+    return bounds;
+  }
+
+  // src/pcb/placement.ts
+  function readPad(pad) {
+    const shape = pad.getState_Pad();
+    if (!shape || typeof shape[1] !== "number" || typeof shape[2] !== "number") {
+      throw new Error("heater.error.unsupportedExistingPad");
+    }
+    const width = pcbUnitToMm(shape[1]);
+    const height = shape[0] === EPCB_PrimitivePadShapeType.REGULAR_POLYGON ? width : pcbUnitToMm(shape[2]);
+    if (![width, height].every((value) => Number.isFinite(value) && value > 0) || shape[0] === EPCB_PrimitivePadShapeType.REGULAR_POLYGON && (!Number.isInteger(shape[2]) || shape[2] < 3)) {
+      throw new Error("heater.error.unsupportedExistingPad");
+    }
+    const circular = shape[0] === EPCB_PrimitivePadShapeType.ELLIPSE && Math.abs(width - height) < 1e-3;
+    const connectionDiameter = shape[0] === EPCB_PrimitivePadShapeType.REGULAR_POLYGON ? width * Math.cos(Math.PI / shape[2]) : Math.min(width, height);
+    return {
+      primitiveId: pad.getState_PrimitiveId(),
+      point: { x: pcbUnitToMm(pad.getState_X()), y: pcbUnitToMm(pad.getState_Y()) },
+      padNumber: pad.getState_PadNumber(),
+      netName: pad.getState_Net(),
+      layer: pad.getState_Layer(),
+      diameterMm: connectionDiameter,
+      keepoutDiameterMm: circular ? width : Math.hypot(width, height),
+      isRound: circular,
+      isExisting: true
+    };
+  }
+  async function readBoardPlacement(shape, customPads, useNtcKeepouts) {
+    if (!customPads && !useNtcKeepouts)
+      return { startPad: void 0, endPad: void 0, ntcKeepouts: [] };
+    try {
+      await assertPcbDocument();
+      const bounds = shape.bounds;
+      let pads = [];
+      if (customPads) {
+        const boardPads = (await eda.pcb_PrimitivePad.getAll()).filter((pad) => {
+          const x = pcbUnitToMm(pad.getState_X());
+          const y = pcbUnitToMm(pad.getState_Y());
+          return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
+        });
+        if (boardPads.length < 2) {
+          throw new Error("heater.error.placeTwoPads");
+        }
+        let selectedPads = boardPads;
+        if (boardPads.length > 2) {
+          const selected = new Set(await eda.pcb_SelectControl.getAllSelectedPrimitives_PrimitiveId());
+          selectedPads = boardPads.filter((pad) => selected.has(pad.getState_PrimitiveId()));
+          if (selectedPads.length !== 2) {
+            throw new Error("heater.error.selectTwoPads");
+          }
+        }
+        pads = selectedPads.map(readPad).sort((a, b) => a.padNumber.localeCompare(b.padNumber, void 0, { numeric: true }) || a.primitiveId.localeCompare(b.primitiveId));
+      }
+      const ntcKeepouts = [];
+      if (useNtcKeepouts) {
+        const regions = await eda.pcb_PrimitiveRegion.getAll();
+        for (const region of regions) {
+          const rules = region.getState_RuleType();
+          if (!rules.includes(EPCB_PrimitiveRegionRuleType.NO_WIRES) && !rules.includes(EPCB_PrimitiveRegionRuleType.NO_COMPONENTS)) {
+            continue;
+          }
+          const polygon = region.getState_ComplexPolygon();
+          if (typeof polygon?.getSource !== "function") {
+            throw new TypeError("heater.error.readKeepoutFailed");
+          }
+          const { left, right, top, bottom } = regionSourceBounds(polygon.getSource());
+          if (right < bounds.left || left > bounds.right || bottom < bounds.top || top > bounds.bottom) {
+            continue;
+          }
+          ntcKeepouts.push({
+            primitiveId: region.getState_PrimitiveId(),
+            center: { x: (left + right) / 2, y: (top + bottom) / 2 },
+            widthMm: right - left,
+            heightMm: bottom - top,
+            clearanceMm: 0.05
+          });
+        }
+        if (useNtcKeepouts && ntcKeepouts.length === 0) {
+          throw new Error("heater.error.placeNtcKeepout");
+        }
+      }
+      return { startPad: pads[0], endPad: pads[1], ntcKeepouts };
+    } catch (error) {
+      console.error("[Heater]", "Could not read existing pads or placement keepouts", error);
+      throw error;
+    }
   }
 
   // src/pcb/selection.ts
@@ -5233,6 +5953,9 @@ var edaEsbuildExportName = (() => {
         issues.push({ field: "area", messageKey: "heater.error.areaTooSmall", level: "error" });
       }
     }
+    if (shape?.rings.length) {
+      issues.push(...placementIssues(params).map((messageKey) => ({ messageKey, level: "error" })));
+    }
     return issues;
   }
   function hasBlockingIssue(issues) {
@@ -5278,7 +6001,7 @@ var edaEsbuildExportName = (() => {
   var MATERIAL_CLOSE_RESISTANCE_EPSILON = 5e-3;
   var CIRCULAR_SINGLE_LINE_WIDTHS_MM = [1, 1.5, 2, 2.5, 3, 4, 5, 6];
   var RESULT_CACHE_LIMIT = 16;
-  var AUTO_RECOMMENDED_MATERIAL_PRESET = "sus304-0.03";
+  var AUTO_RECOMMENDED_MATERIAL_PRESET = "sus304";
   var RESISTANCE_PRIORITY_LINE_WIDTHS_MM = [1, 1.5, 2, 2.5, 3];
   var AUTO_LINE_WIDTH_BINARY_SEARCH_STEPS = 8;
   var AUTO_LINE_WIDTH_MIN_INTERVAL_MM = 0.01;
@@ -5545,7 +6268,7 @@ var edaEsbuildExportName = (() => {
   function populateMaterialOptions() {
     const materialSelect = select("materialPreset");
     materialSelect.innerHTML = "";
-    const materials = Object.values(MATERIALS).filter((material) => material.preset !== "custom").sort((first, second) => second.resistivity - first.resistivity);
+    const materials = Object.values(MATERIALS).sort((first, second) => second.resistivity - first.resistivity);
     for (const material of materials) {
       const option = document.createElement("option");
       option.value = material.preset;
@@ -5561,7 +6284,8 @@ var edaEsbuildExportName = (() => {
       ...DEFAULT_PARAMS.area,
       ...stored.area
     };
-    const materialPreset = stored.materialPreset in MATERIALS ? stored.materialPreset : DEFAULT_PARAMS.materialPreset;
+    const storedMaterialPreset = String(stored.materialPreset).replace(/-0\.(03|05|08)$/, "");
+    const materialPreset = storedMaterialPreset in MATERIALS ? storedMaterialPreset : DEFAULT_PARAMS.materialPreset;
     return {
       ...DEFAULT_PARAMS,
       ...stored,
@@ -5570,8 +6294,8 @@ var edaEsbuildExportName = (() => {
       optimizationMode: "resistance",
       traceShapeMode: TRACE_SHAPE_MODES.includes(stored.traceShapeMode) ? stored.traceShapeMode : DEFAULT_PARAMS.traceShapeMode,
       materialPreset,
-      materialThicknessMm: materialPreset === stored.materialPreset ? stored.materialThicknessMm : DEFAULT_PARAMS.materialThicknessMm,
-      materialResistivity: materialPreset === stored.materialPreset ? stored.materialResistivity : DEFAULT_PARAMS.materialResistivity,
+      materialThicknessMm: storedMaterialPreset in MATERIALS ? stored.materialThicknessMm : DEFAULT_PARAMS.materialThicknessMm,
+      materialResistivity: storedMaterialPreset in MATERIALS ? stored.materialResistivity : DEFAULT_PARAMS.materialResistivity,
       area,
       areaShape: stored.areaShape ?? rectToAreaShape(area, "manual"),
       startPoint: {
@@ -5609,6 +6333,8 @@ var edaEsbuildExportName = (() => {
     setNumber("circleRadiusMm", Math.max(Math.abs(params.area.x2 - params.area.x1), Math.abs(params.area.y2 - params.area.y1)));
     setNumber("autoPadDiameterMm", params.startPad?.diameterMm ?? params.endPad?.diameterMm ?? autoBoardPadDiameterMm(params.lineWidthMm));
     setNumber("startX", params.startPoint.x);
+    input("customPadPositions").checked = params.customPadPositions ?? false;
+    input("ntcEnabled").checked = params.useNtcKeepouts ?? false;
     setNumber("startY", params.startPoint.y);
     setNumber("endX", params.endPoint.x);
     setNumber("endY", params.endPoint.y);
@@ -5678,6 +6404,9 @@ var edaEsbuildExportName = (() => {
       ...currentParams,
       area,
       areaShape: shape,
+      customPadPositions: setupModeValue() === "existing" && input("customPadPositions").checked,
+      useNtcKeepouts: setupModeValue() === "existing" && input("ntcEnabled").checked,
+      ntcKeepouts: setupModeValue() === "existing" && input("ntcEnabled").checked ? currentParams.ntcKeepouts : void 0,
       startPoint,
       endPoint,
       startPad: collectedPadAnchor(currentParams.startPad, startPoint, "start", shape.source),
@@ -5694,7 +6423,7 @@ var edaEsbuildExportName = (() => {
       targetPowerW: numberValue("targetPowerW", DEFAULT_PARAMS.targetPowerW),
       productType: DEFAULT_PARAMS.productType,
       materialPreset,
-      materialThicknessMm: autoMaterialRecommendation ? MATERIALS[materialPreset]?.thicknessMm ?? DEFAULT_PARAMS.materialThicknessMm : numberValue("materialThicknessMm", DEFAULT_PARAMS.materialThicknessMm),
+      materialThicknessMm: numberValue("materialThicknessMm", DEFAULT_PARAMS.materialThicknessMm),
       materialResistivity: autoMaterialRecommendation ? MATERIALS[materialPreset]?.resistivity ?? DEFAULT_PARAMS.materialResistivity : numberValue("materialResistivity", DEFAULT_PARAMS.materialResistivity),
       groupCount: Math.max(1, Math.round(numberValue("groupCount", DEFAULT_PARAMS.groupCount))),
       doubleLayer: input("doubleLayer").checked,
@@ -6226,7 +6955,7 @@ var edaEsbuildExportName = (() => {
   }
   function feederPathIntersections(paths, sharedPoint) {
     let intersections = 0;
-    const pathSegments = paths.map((path) => segmentsFromPoints2(path, "lead"));
+    const pathSegments = paths.map((path) => segmentsFromPoints3(path, "lead"));
     for (let firstPathIndex = 0; firstPathIndex < pathSegments.length; firstPathIndex += 1) {
       for (let secondPathIndex = firstPathIndex + 1; secondPathIndex < pathSegments.length; secondPathIndex += 1) {
         for (const firstSegment of pathSegments[firstPathIndex]) {
@@ -6307,7 +7036,7 @@ var edaEsbuildExportName = (() => {
     const bestPaths = bestCandidate?.paths ?? buildPaths(endpointOrders[0]);
     const segments = [];
     for (const path of bestPaths) {
-      segments.push(...segmentsFromPoints2(path, "lead"));
+      segments.push(...segmentsFromPoints3(path, "lead"));
     }
     return segments;
   }
@@ -6372,7 +7101,7 @@ var edaEsbuildExportName = (() => {
       const useCurrentMaterialValues = useSelectedMaterial && materialDefinition.preset === params.materialPreset;
       const material = {
         ...materialDefinition,
-        thicknessMm: useCurrentMaterialValues ? params.materialThicknessMm : materialDefinition.thicknessMm,
+        thicknessMm: params.materialThicknessMm,
         resistivity: useCurrentMaterialValues ? params.materialResistivity : materialDefinition.resistivity
       };
       const branchResistancesOhm = branchLengthsMm.map(
@@ -6479,12 +7208,12 @@ var edaEsbuildExportName = (() => {
       const center = { x: entry.x + outDir.x * radius, y: entry.y + outDir.y * radius };
       const startAngle = Math.atan2(entry.y - center.y, entry.x - center.x);
       const endAngle = Math.atan2(exit.y - center.y, exit.x - center.x);
-      const cross = inDir.x * outDir.y - inDir.y * outDir.x;
+      const cross2 = inDir.x * outDir.y - inDir.y * outDir.x;
       let delta = endAngle - startAngle;
-      if (cross > 0 && delta < 0) {
+      if (cross2 > 0 && delta < 0) {
         delta += Math.PI * 2;
       }
-      if (cross < 0 && delta > 0) {
+      if (cross2 < 0 && delta > 0) {
         delta -= Math.PI * 2;
       }
       const steps = Math.max(3, Math.ceil(Math.abs(delta) / (Math.PI / 10)));
@@ -6500,7 +7229,7 @@ var edaEsbuildExportName = (() => {
     rounded.push({ ...points[points.length - 1] });
     return rounded;
   }
-  function segmentsFromPoints2(points, role = "heater") {
+  function segmentsFromPoints3(points, role = "heater") {
     const segments = [];
     for (let index = 1; index < points.length; index += 1) {
       const segment = leadSegment(points[index - 1], points[index], role);
@@ -6648,7 +7377,7 @@ var edaEsbuildExportName = (() => {
   function buildCombTemplateRoute(params, lineWidthMm, laneSpacingMm, columnCount) {
     const comb = buildCombCenterline(params, lineWidthMm, laneSpacingMm, columnCount);
     const roundedPoints = roundedPolyline(comb.points, comb.cornerRadiusMm);
-    const segments = segmentsFromPoints2(roundedPoints);
+    const segments = segmentsFromPoints3(roundedPoints);
     const lengthMm = segments.reduce((sum, segment) => sum + pointDistance(segment.start, segment.end), 0);
     const groupWidthMm = lineWidthMm * PARALLEL_LITE_BRANCH_COUNT + laneSpacingMm;
     const targetResistanceOhm = resistanceFromPower(params.voltageV, params.targetPowerW);
@@ -6829,7 +7558,7 @@ var edaEsbuildExportName = (() => {
   }
   function buildCircularTemplateRoute(params, lineWidthMm, laneSpacingMm) {
     const circular = buildCircularCenterline(params, lineWidthMm, laneSpacingMm);
-    const segments = segmentsFromPoints2(circular.points);
+    const segments = segmentsFromPoints3(circular.points);
     const lengthMm = segments.reduce((sum, segment) => sum + pointDistance(segment.start, segment.end), 0);
     const groupWidthMm = lineWidthMm * PARALLEL_LITE_BRANCH_COUNT + laneSpacingMm;
     const targetResistanceOhm = resistanceFromPower(params.voltageV, params.targetPowerW);
@@ -6915,13 +7644,13 @@ var edaEsbuildExportName = (() => {
     if (lineWidthMm <= 1) {
       return 0;
     }
-    if (material.preset.startsWith("sus304-")) {
+    if (material.preset === "sus304") {
       return 3;
     }
-    if (material.preset.startsWith("fecral-")) {
+    if (material.preset === "fecral") {
       return 2;
     }
-    if (material.preset.startsWith("brass-")) {
+    if (material.preset === "brass") {
       return 1;
     }
     return 0;
@@ -7047,11 +7776,11 @@ var edaEsbuildExportName = (() => {
       lineWidthMm,
       laneSpacingMm
     );
-    return segmentsFromPoints2(roundedPolyline(offsetPoints, branchCornerRadiusMm));
+    return segmentsFromPoints3(roundedPolyline(offsetPoints, branchCornerRadiusMm));
   }
   function temporaryParallelRecommendation(params, lineWidthMm, laneSpacingMm) {
     return {
-      material: MATERIALS[params.materialPreset] ?? MATERIALS.custom,
+      material: autoBoardMaterial(params),
       lineWidthMm,
       laneSpacingMm,
       virtualLineWidthMm: lineWidthMm,
@@ -7338,7 +8067,7 @@ var edaEsbuildExportName = (() => {
           buildCircularParallelBranchPoints(params, 0, lineWidthMm, laneSpacingMm, outerRadiusMm, outerRowCount, branchPitchMm),
           buildCircularParallelBranchPoints(params, 1, lineWidthMm, laneSpacingMm, innerOuterRadiusMm, innerRowCount, branchPitchMm)
         ];
-        const branchSegments = branchPoints.map((points) => segmentsFromPoints2(points));
+        const branchSegments = branchPoints.map((points) => segmentsFromPoints3(points));
         const candidate = circularParallelCandidateFromBranches(
           params,
           branchSegments,
@@ -7769,8 +8498,12 @@ var edaEsbuildExportName = (() => {
     if (gridExpansionMode && (select("terminalSide").value === "diagonal" || select("terminalSide").value === "sameSide")) {
       select("terminalSide").value = "bottom";
     }
-    select("terminalSide").disabled = busy;
-    input("autoPadDiameterMm").disabled = busy;
+    const customPads = existingMode && input("customPadPositions").checked;
+    document.querySelector(".placement-section").hidden = !existingMode;
+    input("customPadPositions").disabled = busy || !existingMode;
+    input("ntcEnabled").disabled = busy || !existingMode;
+    select("terminalSide").disabled = busy || customPads;
+    input("autoPadDiameterMm").disabled = busy || customPads;
     input("autoMaterialRecommend").closest(".auto-material-toggle")?.toggleAttribute("hidden", gridExpansionMode);
     for (const value of ["diagonal", "sameSide"]) {
       const option = select("terminalSide").querySelector(`option[value="${value}"]`);
@@ -7807,7 +8540,7 @@ var edaEsbuildExportName = (() => {
     const preset = select("materialPreset").value;
     const material = MATERIALS[preset];
     const readonly = isAutoMaterialRecommendationSelected() || (material?.readonly ?? false);
-    input("materialThicknessMm").readOnly = readonly;
+    input("materialThicknessMm").readOnly = false;
     input("materialResistivity").readOnly = readonly;
   }
   function applyMaterialPreset() {
@@ -7817,7 +8550,6 @@ var edaEsbuildExportName = (() => {
       updateMaterialReadonly();
       return;
     }
-    setNumber("materialThicknessMm", material.thicknessMm);
     setNumber("materialResistivity", material.resistivity);
     updateMaterialReadonly();
   }
@@ -7873,10 +8605,10 @@ var edaEsbuildExportName = (() => {
     if (element.id === "voltageV" || element.id === "targetPowerW") {
       updateTargetResistancePreview();
     }
-    if (["materialPreset", "autoMaterialRecommend", "voltageV", "targetPowerW", "terminalSide", "autoPadDiameterMm", "boardWidthMm", "boardHeightMm", "circleRadiusMm"].includes(element.id) || ["setupMode", "traceShapeMode"].includes(element.getAttribute("name") ?? "")) {
+    if (["materialPreset", "autoMaterialRecommend", "voltageV", "targetPowerW", "terminalSide", "autoPadDiameterMm", "boardWidthMm", "boardHeightMm", "circleRadiusMm"].includes(element.id) || ["customPadPositions", "ntcEnabled"].includes(element.id) || ["setupMode", "traceShapeMode"].includes(element.getAttribute("name") ?? "")) {
       markAutoBoardSummaryStale();
     }
-    if (element.getAttribute("name") === "setupMode") {
+    if (element.getAttribute("name") === "setupMode" || ["customPadPositions", "ntcEnabled"].includes(element.id)) {
       void handleSetupModeChange();
     }
     updateSpacingMode();
@@ -7952,7 +8684,7 @@ var edaEsbuildExportName = (() => {
       spacingMode: "auto",
       optimizationMode: "resistance"
     };
-    if (candidateParams.traceShapeMode !== "circular") {
+    if (candidateParams.customPadPositions || candidateParams.traceShapeMode !== "circular") {
       return candidateParams;
     }
     const bounds = candidateParams.areaShape?.bounds ?? rectToAreaShape(candidateParams.area).bounds;
@@ -7988,22 +8720,22 @@ var edaEsbuildExportName = (() => {
     };
   }
   function materialParams(params, material) {
-    const useCurrentMaterialValues = material.preset === params.materialPreset && material.preset === "custom";
+    const useCurrentMaterialValues = material.preset === params.materialPreset;
     return {
       ...params,
       materialPreset: material.preset,
-      materialThicknessMm: useCurrentMaterialValues ? params.materialThicknessMm : material.thicknessMm,
+      materialThicknessMm: params.materialThicknessMm,
       materialResistivity: useCurrentMaterialValues ? params.materialResistivity : material.resistivity
     };
   }
   function materialCandidatePreferenceRank(material) {
-    if (material.preset.startsWith("sus304-")) {
+    if (material.preset === "sus304") {
       return 4;
     }
-    if (material.preset.startsWith("fecral-")) {
+    if (material.preset === "fecral") {
       return 3;
     }
-    if (material.preset.startsWith("brass-")) {
+    if (material.preset === "brass") {
       return 2;
     }
     return 1;
@@ -8013,22 +8745,29 @@ var edaEsbuildExportName = (() => {
   }
   function materialCandidates(params, autoRecommend) {
     if (!autoRecommend) {
-      return [MATERIALS[params.materialPreset] ?? MATERIALS.custom];
+      return [{
+        ...MATERIALS[params.materialPreset] ?? MATERIALS.custom,
+        thicknessMm: params.materialThicknessMm,
+        resistivity: params.materialResistivity
+      }];
     }
-    const priorityPresets = ["sus304-0.03", "sus304-0.05", "fecral-0.03", "brass-0.03"];
+    const priorityPresets = ["sus304", "fecral", "constantan", "brass"];
     const priorityMaterials = priorityPresets.map((preset) => MATERIALS[preset]).filter((material) => Boolean(material) && material.recommendedProducts.includes(params.productType));
     const prioritySet = new Set(priorityMaterials.map((material) => material.preset));
     const otherMaterials = Object.values(MATERIALS).filter((material) => material.preset !== "custom" && material.recommendedProducts.includes(params.productType)).filter((material) => !prioritySet.has(material.preset)).sort((first, second) => materialCandidatePreferenceRank(second) - materialCandidatePreferenceRank(first) || materialUnitResistanceRank(second) - materialUnitResistanceRank(first));
-    return [...priorityMaterials, ...otherMaterials];
+    return [...priorityMaterials, ...otherMaterials].map((material) => ({
+      ...material,
+      thicknessMm: params.materialThicknessMm
+    }));
   }
   function materialFamilyRank(material) {
-    if (material.preset.startsWith("sus304-")) {
+    if (material.preset === "sus304") {
       return 1;
     }
-    if (material.preset.startsWith("fecral-")) {
+    if (material.preset === "fecral") {
       return 2;
     }
-    if (material.preset.startsWith("brass-")) {
+    if (material.preset === "brass") {
       return 3;
     }
     return 4;
@@ -8632,6 +9371,16 @@ var edaEsbuildExportName = (() => {
     const startedAt = performance.now();
     const range = productLineWidthRange(params);
     const targetResistanceOhm = resistanceFromPower(params.voltageV, params.targetPowerW);
+    if (params.customPadPositions && params.traceShapeMode !== "gridExpansion") {
+      const candidateParams = materialParams(params, material);
+      const initialWidth = prioritizedLineWidthCandidates(params, material)[0] ?? range.min;
+      const fit = fitExistingPadPower(candidateParams, range.min, range.max, initialWidth);
+      if (fit) {
+        const calculation = calculateSingleLineResultFromRoute(fit.params, baseIssues, fit.route);
+        return materialCandidateFromCalculation(material, calculation, fit.params.lineWidthMm);
+      }
+      return failedMaterialCandidate(material, initialWidth, new Error("heater.error.noSpacingSolution"));
+    }
     const evaluations = /* @__PURE__ */ new Map();
     let best;
     const evaluate = (lineWidthMm) => {
@@ -8856,7 +9605,7 @@ var edaEsbuildExportName = (() => {
     if (!route) {
       throw new Error("heater.error.noSpacingSolution");
     }
-    const electrical = calculateElectrical(params, route);
+    const electrical = calculateElectrical(params, route, params.ambientTemperatureC);
     const thermal = calculateThermal(params, route, parallel.totalPowerW);
     const issues = [...baseIssues];
     for (const warningKey of parallel.output.warnings) {
@@ -8885,13 +9634,13 @@ var edaEsbuildExportName = (() => {
     if (candidate.lineWidthMm <= 1) {
       return 0;
     }
-    if (candidate.material.preset.startsWith("sus304-")) {
+    if (candidate.material.preset === "sus304") {
       return 3;
     }
-    if (candidate.material.preset.startsWith("fecral-")) {
+    if (candidate.material.preset === "fecral") {
       return 2;
     }
-    if (candidate.material.preset.startsWith("brass-")) {
+    if (candidate.material.preset === "brass") {
       return 1;
     }
     return 0;
@@ -9049,7 +9798,7 @@ var edaEsbuildExportName = (() => {
     return rankedSingleCandidatesForParallel(candidates);
   }
   function addPromisingParallelCandidates(params, baseIssues, candidates, exhaustiveByMaterial = false) {
-    if (params.traceShapeMode === "circular") {
+    if (params.ntcKeepouts?.length || params.useNtcKeepouts || params.customPadPositions || params.traceShapeMode === "circular") {
       return;
     }
     const ranked = exhaustiveByMaterial ? parallelSeedsByMaterial(candidates) : bestParallelSeedByMaterialFamily(candidates);
@@ -9096,7 +9845,7 @@ var edaEsbuildExportName = (() => {
       evaluateRemainingStandardWidths,
       refineWithBinarySearch
     });
-    if (virtualRoutes) {
+    if (virtualRoutes || params.customPadPositions) {
       const solvedCandidates = solveLineWidthMaterialCandidate(params, baseIssues, material, virtualRoutes);
       if (solvedCandidates.some((candidate) => candidate.calculation)) {
         const best2 = chooseBestMaterialCandidate(solvedCandidates);
@@ -9158,7 +9907,7 @@ var edaEsbuildExportName = (() => {
     const startedAt = performance.now();
     const candidates = [];
     const materials = materialCandidates(params, autoRecommend);
-    const useSerpentineVirtualRoutes = params.traceShapeMode === "serpentine";
+    const useSerpentineVirtualRoutes = params.traceShapeMode === "serpentine" && !params.ntcKeepouts?.length && !params.useNtcKeepouts && !params.customPadPositions;
     profileLog2("calculation:start", {
       autoRecommend,
       setupMode: setupModeValue(),
@@ -9371,7 +10120,7 @@ var edaEsbuildExportName = (() => {
           }
           const selectedMaterial = MATERIALS[calculation.params.materialPreset] ?? MATERIALS.custom;
           if (autoRecommendMaterial) {
-            setNumber("materialThicknessMm", selectedMaterial.thicknessMm);
+            setNumber("materialThicknessMm", calculation.params.materialThicknessMm);
             setNumber("materialResistivity", selectedMaterial.resistivity);
           }
           if (params.traceShapeMode === "gridExpansion") {
@@ -9498,7 +10247,11 @@ var edaEsbuildExportName = (() => {
   }
   async function clearGenerated(showMessage) {
     const startedAt = performance.now();
-    const ids = generatedIds.length > 0 ? generatedIds : getStoredIds("generated");
+    const existingIds = /* @__PURE__ */ new Set([
+      ...[currentParams.startPad, currentParams.endPad].filter((pad) => pad?.isExisting).map((pad) => pad.primitiveId),
+      ...(currentParams.ntcKeepouts ?? []).map((region) => region.primitiveId)
+    ]);
+    const ids = (generatedIds.length > 0 ? generatedIds : getStoredIds("generated")).filter((id) => !existingIds.has(id));
     profileLog2("clearGenerated:start", { ids: ids.length, showMessage });
     await bestEffortSdkCleanup(async () => {
       await removePrimitives(ids);
@@ -9516,6 +10269,7 @@ var edaEsbuildExportName = (() => {
     try {
       const base = collectParams();
       const setup = await readSelectedHeatingSetup(base.netName || DEFAULT_PARAMS.netName);
+      const placement = await readBoardPlacement(setup.areaShape, base.customPadPositions ?? false, base.useNtcKeepouts ?? false);
       const bounds = setup.areaShape.bounds;
       const boardArea = {
         x1: bounds.left,
@@ -9529,7 +10283,7 @@ var edaEsbuildExportName = (() => {
       const padCenterInsetMm = routeMarginMm + base.lineWidthMm / 2;
       const pitchMm = Math.max(base.lineWidthMm + preferredWireSpacingMm3(base, base.lineWidthMm), 1e-3);
       const padCenterGapMm = Math.max(padDiameterMm4 + pitchMm, padDiameterMm4 * 2, pitchMm);
-      const padCenters = setup.areaShape.kind === "polygon" && base.traceShapeMode === "circular" ? circularPadCenters(
+      const padCenters = base.customPadPositions ? { start: base.startPoint, end: base.endPoint } : setup.areaShape.kind === "polygon" && base.traceShapeMode === "circular" ? circularPadCenters(
         select("terminalSide").value,
         { x: bounds.centerX, y: bounds.centerY },
         Math.min(bounds.width, bounds.height) / 2,
@@ -9541,12 +10295,13 @@ var edaEsbuildExportName = (() => {
         padCenterInsetMm,
         padCenterGapMm
       );
-      const startPad = autoPadAnchor(padCenters.start, "1", netNameFromVoltage(base.voltageV), padDiameterMm4);
-      const endPad = autoPadAnchor(padCenters.end, "2", netNameFromVoltage(base.voltageV), padDiameterMm4);
+      const startPad = placement.startPad ?? autoPadAnchor(padCenters.start, "1", netNameFromVoltage(base.voltageV), padDiameterMm4);
+      const endPad = placement.endPad ?? autoPadAnchor(padCenters.end, "2", netNameFromVoltage(base.voltageV), padDiameterMm4);
       const next = {
         ...base,
         area: boardArea,
         areaShape: setup.areaShape,
+        ntcKeepouts: placement.ntcKeepouts,
         startPoint: startPad.point,
         endPoint: endPad.point,
         startPad,
@@ -9576,6 +10331,9 @@ var edaEsbuildExportName = (() => {
     return loadBoardAndPadsFromCanvas(false);
   }
   async function commitExistingPadRings(params) {
+    if (params.customPadPositions) {
+      return [];
+    }
     const pads = [params.startPad, params.endPad].filter((pad) => Boolean(pad));
     const padIds = await createRoundPads(pads, params.netName);
     pads.forEach((pad, index) => {
@@ -9587,7 +10345,8 @@ var edaEsbuildExportName = (() => {
     return [...padIds, ...ringIds];
   }
   function usesFreeEndpointPadMode() {
-    if (traceShapeModeValue() === "gridExpansion") {
+    const usesBoardPlacement = setupModeValue() === "existing" && (input("customPadPositions").checked || input("ntcEnabled").checked);
+    if (usesBoardPlacement || traceShapeModeValue() === "gridExpansion") {
       return false;
     }
     const side = select("terminalSide").value;
@@ -9625,7 +10384,11 @@ var edaEsbuildExportName = (() => {
     };
   }
   function autoBoardMaterial(params) {
-    return MATERIALS[params.materialPreset] ?? MATERIALS[AUTO_RECOMMENDED_MATERIAL_PRESET];
+    return {
+      ...MATERIALS[params.materialPreset] ?? MATERIALS[AUTO_RECOMMENDED_MATERIAL_PRESET],
+      thicknessMm: params.materialThicknessMm,
+      resistivity: params.materialResistivity
+    };
   }
   function autoPadAnchor(point, padNumber, netName, diameterMm) {
     return {
@@ -9898,7 +10661,7 @@ var edaEsbuildExportName = (() => {
   async function commitAutoBoardSetupForCandidate(candidate) {
     const calculation = candidate.calculation;
     if (!calculation) {
-      return [];
+      return void 0;
     }
     const selectedLineWidthMm2 = candidate.parallelResult?.recommendation.lineWidthMm || calculation.route.metrics.actualLineWidthMm || candidate.lineWidthMm || calculation.params.lineWidthMm;
     const created = await createAutoBoardSetup(calculation.params, {
@@ -9910,7 +10673,7 @@ var edaEsbuildExportName = (() => {
       padDiameterMm: autoBoardPadDiameterInputMm(selectedLineWidthMm2),
       terminalSide: select("terminalSide").value
     });
-    return [...created.boardOutlineIds, ...created.padIds, ...created.padRingIds];
+    return { ids: [...created.boardOutlineIds, ...created.padIds, ...created.padRingIds], params: created.plan.params, route: created.plan.route };
   }
   async function generateMaterialComparisonCandidate(candidateIndex) {
     const candidate = lastMaterialComparison[candidateIndex];
@@ -9918,40 +10681,72 @@ var edaEsbuildExportName = (() => {
       showInfo(t("heater.error.noSpacingSolution"));
       return;
     }
+    let calculation = candidate.calculation;
     await withBusy(async () => {
       const setupIds = [];
       const autoSetupMode = setupModeValue() === "auto";
-      await clearGenerated(false);
       if (autoSetupMode) {
-        setupIds.push(...await commitAutoBoardSetupForCandidate(candidate));
+        await clearGenerated(false);
+        const setup = await commitAutoBoardSetupForCandidate(candidate);
+        if (!setup)
+          throw new Error("heater.error.noSpacingSolution");
+        setupIds.push(...setup.ids);
+        if (!candidate.parallelResult && (setup.params.traceShapeMode === "serpentine" || setup.params.traceShapeMode === "auto")) {
+          calculation = calculateSingleLineResultFromRoute(setup.params, [], setup.route);
+          candidate.calculation = calculation;
+        }
         if (setupIds.length === 0) {
           throw new Error("heater.error.noSpacingSolution");
         }
       } else if (!await prepareExistingBoardForGenerate()) {
         return;
       } else {
+        const latest = collectParams();
+        if (!candidate.parallelResult) {
+          const params = {
+            ...calculation.params,
+            area: latest.area,
+            areaShape: latest.areaShape,
+            customPadPositions: latest.customPadPositions,
+            useNtcKeepouts: latest.useNtcKeepouts,
+            ntcKeepouts: latest.ntcKeepouts,
+            startPoint: latest.startPoint,
+            endPoint: latest.endPoint,
+            startPad: latest.startPad,
+            endPad: latest.endPad
+          };
+          calculation = calculateSingleLineResult(params, []);
+          candidate.calculation = calculation;
+        } else if (latest.ntcKeepouts?.length || latest.customPadPositions) {
+          throw new Error("heater.error.placementChanged");
+        }
+        await clearGenerated(false);
         if (usesFreeEndpointPadMode()) {
-          const existingSetup = await commitExistingFreeEndpointPads(candidate.calculation.params);
+          const existingSetup = await commitExistingFreeEndpointPads(calculation.params);
           setupIds.push(...existingSetup.ids);
           candidate.calculation = {
-            ...candidate.calculation,
+            ...calculation,
             params: existingSetup.params,
             route: existingSetup.route
           };
+          calculation = candidate.calculation;
         } else {
           setupIds.push(...await commitExistingPadRings(collectParams()));
         }
       }
       let ids;
+      assertNtcClearance(collectParams(), calculation.route);
+      assertSerpentinePadClearance(calculation.params, calculation.route);
+      assertRouteClearance(calculation.route.segments, calculation.route.metrics.actualLineWidthMm, calculation.route.metrics.wireSpacingMm);
       if (candidate.parallelResult) {
-        const output = outputForNet(candidate.parallelResult.output, candidate.calculation.params.netName);
+        const output = outputForNet(candidate.parallelResult.output, calculation.params.netName);
         ids = await createTrackGroups(output.groups);
       } else {
-        const segments = segmentsForPcbOutput(candidate.calculation);
+        const segments = segmentsForPcbOutput(calculation);
         ids = await createTrackSegments(
           segments,
-          candidate.calculation.route.metrics.actualLineWidthMm,
-          candidate.calculation.params.netName
+          calculation.route.metrics.actualLineWidthMm,
+          calculation.params.netName
         );
       }
       if (ids.length === 0) {
@@ -9967,13 +10762,13 @@ var edaEsbuildExportName = (() => {
       }));
       renderMaterialComparisonDialog();
       if (candidate.parallelResult) {
-        renderParallelLiteResult(candidate.parallelResult, candidate.calculation.params);
+        renderParallelLiteResult(candidate.parallelResult, calculation.params);
       } else {
-        renderCalculation(candidate.calculation);
+        renderCalculation(calculation);
       }
       updateButtons();
       showToast(t("heater.toast.generateDone"));
-      maybeShowLineWidthSpacingAdvice(candidate.calculation.route);
+      maybeShowLineWidthSpacingAdvice(calculation.route);
     }, "generateRoute");
   }
   async function handleGenerate() {
@@ -10041,7 +10836,11 @@ var edaEsbuildExportName = (() => {
         profileLog2("handleGenerate:commitExistingPadRings:done", { ids: setupIds.length });
       }
       let ids;
-      if (calculation.params.traceShapeMode !== "gridExpansion" && lastParallelLiteResult && _parallelResultImprovesResistance(calculation, lastParallelLiteResult)) {
+      assertNtcClearance(outputParams, outputRoute);
+      assertSerpentinePadClearance(outputParams, outputRoute);
+      assertGridPlacementInvariants(outputParams, outputRoute);
+      assertRouteClearance(outputRoute.segments, outputRoute.metrics.actualLineWidthMm, outputRoute.metrics.wireSpacingMm);
+      if (calculation.params.traceShapeMode !== "gridExpansion" && !outputParams.ntcKeepouts?.length && !outputParams.customPadPositions && lastParallelLiteResult && _parallelResultImprovesResistance(calculation, lastParallelLiteResult)) {
         profileLog2("handleGenerate:createTrackGroups:start", { groups: lastParallelLiteResult.output.groups.length });
         const output = outputForNet(lastParallelLiteResult.output, calculation.params.netName);
         ids = await createTrackGroups(output.groups);
@@ -10065,6 +10864,10 @@ var edaEsbuildExportName = (() => {
       }
       generatedIds = ids;
       await setStoredIds("generated", ids);
+      if (outputRoute !== calculation.route || outputParams !== calculation.params) {
+        const outputCalculation = calculateSingleLineResultFromRoute(outputParams, validateParams(outputParams), outputRoute);
+        renderCalculation(outputCalculation);
+      }
       updateButtons();
       await nextPaint2();
       showToast(t("heater.toast.generateDone"));

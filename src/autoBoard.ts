@@ -12,6 +12,7 @@ import type {
 import { DEFAULT_PARAMS } from './defaults';
 import { lineLengthRatio, resistanceFromGeometry, resistanceFromPower } from './electrical';
 import { areaShapeFromRing, generateHeaterRoute, rectToAreaShape } from './geometry';
+import { assertSerpentinePadClearance } from './padClearance';
 
 const DEFAULT_AUTO_LINE_WIDTH_MM = 1.5;
 const DEFAULT_BOARD_EDGE_CLEARANCE_MM = 2;
@@ -656,6 +657,7 @@ function buildPlanForSize(
 		params.startPad = startPad.anchor;
 		params.endPad = endPad.anchor;
 	}
+	assertSerpentinePadClearance(params, route);
 	const actualLineLengthMm = route.metrics.singleLayerLengthMm;
 	const singleLayerResistanceOhm = resistanceFromGeometry(
 		actualLineLengthMm,

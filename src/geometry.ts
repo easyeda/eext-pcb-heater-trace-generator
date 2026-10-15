@@ -29,6 +29,9 @@ import {
 	targetLineLength,
 	targetLineLengthFromResistance,
 } from './electrical';
+import { assertSerpentinePadClearance, separateSerpentinePadCopper } from './padClearance';
+import { assertGridPlacementInvariants, assertNtcClearance, padOuterRadius, placementIssues, withNtcRoutingHole, withoutInactiveNtcKeepouts } from './placement';
+import { assertRouteClearance } from './routeClearance';
 
 const EPS = 0.000001;
 const BOUNDARY_EPS = 0.01;
@@ -152,6 +155,8 @@ interface GridExpansionSizing {
 	spacingMm: number;
 	pitchMm: number;
 	theoreticalLengthMm: number;
+	edgeClearanceMm: number;
+	routingMarginMm?: number;
 }
 
 interface GridExpansionLayout {
@@ -1312,7 +1317,8 @@ function preferredOrientation(params: HeaterRouteParams, bounds: Bounds): Orient
  * 按目标电阻估算候选行距。
  * 这里不真正生成完整路径，只给 UI 和后续路由流程提供可排序的候选参数。
  */
-export function estimateSpacingOptions(params: HeaterRouteParams): SpacingOption[] {
+export function estimateSpacingOptions(input: HeaterRouteParams): SpacingOption[] {
+	const params = withoutInactiveNtcKeepouts(input);
 	const shape = params.areaShape ?? rectToAreaShape(params.area);
 	const targetResistance = targetSingleLayerResistance(params);
 	const ratio = lineLengthRatio(targetResistance, params.materialThicknessMm, params.materialResistivity);
@@ -1421,7 +1427,7 @@ function estimateFillSpacingOptions(params: HeaterRouteParams): SpacingOption[] 
 	return options.sort((a, b) => fillOptionScore(params, a, preferred) - fillOptionScore(params, b, preferred));
 }
 
-function estimateCircularAreaOption(params: HeaterRouteParams): SpacingOption | undefined {
+function estimateCircularAreaOption(params: HeaterRouteParams, validateConnections = false): SpacingOption | undefined {
 	const shape = params.areaShape ?? rectToAreaShape(params.area);
 	const pitchMm = params.lineWidthMm + preferredWireSpacingMm(params);
 	const spacingMm = pitchMm - params.lineWidthMm;
@@ -1442,12 +1448,15 @@ function estimateCircularAreaOption(params: HeaterRouteParams): SpacingOption | 
 	};
 	try {
 		const path = buildCircularAreaPath(params, draft);
+		if (params.customPadPositions && validateConnections)
+			assertRouteClearance(pointsToSegments(path.points, 'top', 'heater'), params.lineWidthMm, spacingMm);
 		const center = { x: shape.bounds.centerX, y: shape.bounds.centerY };
 		const lengthMm = pathLength(path.points);
 		const estimated = estimatePowerForLength(params, lengthMm);
 		return {
 			...draft,
 			count: path.rowCount,
+			warnings: params.customPadPositions ? [...draft.warnings, 'heater.warning.circularPadCoverage'] : draft.warnings,
 			pitchMm: path.pitchMm,
 			spacingMm: path.spacingMm,
 			estimatedLengthMm: lengthMm,
@@ -2110,6 +2119,9 @@ function padRingLineWidthMm(pad: PadAnchor): number {
 
 function padRingContactRadiusMm(params: HeaterRouteParams, pad: PadAnchor, currentDistanceMm: number): number {
 	const padRadiusMm = padDiameterMm(pad) / 2;
+	if (pad.isExisting) {
+		return Math.max(0, padRadiusMm - Math.min(params.lineWidthMm / 2, padRadiusMm / 2));
+	}
 	const ringLineWidthMm = padRingLineWidthMm(pad);
 	const ringInnerRadiusMm = padRadiusMm;
 	const ringOuterRadiusMm = padRadiusMm + ringLineWidthMm;
@@ -2210,7 +2222,8 @@ function buildScanPath(params: HeaterRouteParams, orientation: Orientation, coun
 	scanPath.push(...continuousPath);
 	const routedPoints = clampPathToShape(simplifyPath(scanPath).map(point => fromScanPoint(point, orientation)), originalShape);
 	const padTrimmedPoints = params.freeRouteEndpoints ? routedPoints : trimPadEndpointOverlap(routedPoints, params);
-	const roundedPoints = roundedSerpentinePath(padTrimmedPoints, params, originalShape, pitchMm);
+	const separatedPoints = separateSerpentinePadCopper(padTrimmedPoints, params);
+	const roundedPoints = roundedSerpentinePath(simplifyPath(separatedPoints), params, originalShape, pitchMm);
 	return {
 		points: clampPathToShape(roundedPoints, originalShape),
 		rowCount: rows.length,
@@ -2296,7 +2309,7 @@ function counterClockwiseDeltaRad(from: number, to: number): number {
 
 function appendArcPoints(points: Point[], center: Point, radiusMm: number, startAngleRad: number, endAngleRad: number, clockwise: boolean): void {
 	const delta = clockwise ? clockwiseDeltaRad(startAngleRad, endAngleRad) : counterClockwiseDeltaRad(startAngleRad, endAngleRad);
-	const maxStepRad = Math.PI / 40;
+	const maxStepRad = Math.min(Math.PI / 40, 2 * Math.acos(Math.max(-1, 1 - 0.0001 / Math.max(radiusMm, 0.0001))));
 	const steps = Math.max(8, Math.ceil(delta / maxStepRad));
 	for (let step = 1; step <= steps; step += 1) {
 		const ratio = step / steps;
@@ -2331,7 +2344,8 @@ function appendChordSemicircleBridge(
 	if ((bulgeToward.x - bridgeCenter.x) * normal.x + (bulgeToward.y - bridgeCenter.y) * normal.y < 0) {
 		normal = { x: -normal.x, y: -normal.y };
 	}
-	const steps = Math.max(8, Math.ceil(Math.PI / (Math.PI / 40)));
+	const maxStepRad = Math.min(Math.PI / 40, 2 * Math.acos(Math.max(-1, 1 - 0.0001 / Math.max(radiusMm, 0.0001))));
+	const steps = Math.max(8, Math.ceil(Math.PI / maxStepRad));
 	for (let step = 1; step <= steps; step += 1) {
 		const angle = Math.PI - Math.PI * (step / steps);
 		addPathPoint(points, {
@@ -2416,13 +2430,15 @@ function circularEntrySide(params: HeaterRouteParams, shape: HeatingAreaShape): 
 	return startSide === endSide ? startSide : pairedPadEntrySide(params, shape.bounds);
 }
 
-function circularLocalFrame(center: Point, entrySide: Side): {
+function circularLocalFrame(center: Point, entrySide: Side, normal?: Point): {
 	toLocal: (point: Point) => Point;
 	fromLocal: (point: Point) => Point;
 } {
 	const toLocal = (point: Point): Point => {
 		const dx = point.x - center.x;
 		const dy = point.y - center.y;
+		if (normal)
+			return { x: dx * normal.y - dy * normal.x, y: dx * normal.x + dy * normal.y };
 		switch (entrySide) {
 			case 'top':
 				return { x: -dx, y: -dy };
@@ -2436,6 +2452,8 @@ function circularLocalFrame(center: Point, entrySide: Side): {
 		}
 	};
 	const fromLocal = (point: Point): Point => {
+		if (normal)
+			return { x: center.x + point.x * normal.y + point.y * normal.x, y: center.y - point.x * normal.x + point.y * normal.y };
 		switch (entrySide) {
 			case 'top':
 				return { x: center.x - point.x, y: center.y - point.y };
@@ -2528,15 +2546,39 @@ function buildCircularAreaPath(params: HeaterRouteParams, option: SpacingOption)
 	const shape = params.areaShape ?? rectToAreaShape(params.area);
 	const inset = routingInset(params);
 	const center = { x: shape.bounds.centerX, y: shape.bounds.centerY };
-	const outerRadiusMm = circularOuterRadius(shape, center, inset);
+	let outerRadiusMm = circularOuterRadius(shape, center, inset);
 	const pitchMm = option.pitchMm;
 	const spacingMm = option.spacingMm;
 	if (outerRadiusMm <= params.lineWidthMm || pitchMm <= params.lineWidthMm) {
 		throw new Error('heater.error.noSpacingSolution');
 	}
+	let entryNormal: Point | undefined;
+	if (params.customPadPositions && nearestSide(shape.bounds, params.startPoint) === nearestSide(shape.bounds, params.endPoint)) {
+		const startDirection = normalizedVector(center, params.startPoint);
+		const endDirection = normalizedVector(center, params.endPoint);
+		if (startDirection && endDirection)
+			entryNormal = normalizedVector({ x: 0, y: 0 }, { x: startDirection.x + endDirection.x, y: startDirection.y + endDirection.y });
+	}
+	const frame = circularLocalFrame(center, circularEntrySide(params, shape), entryNormal);
+	const localStart = frame.toLocal(params.startPoint);
+	const localEnd = frame.toLocal(params.endPoint);
+	if (params.customPadPositions && Math.abs(localStart.x) + Math.abs(localEnd.x) < EPS)
+		throw new Error('heater.error.noSpacingSolution');
+	if (params.customPadPositions) {
+		// Existing pads can lie inside the old outer radius. Keep the circular
+		// body behind both pads so an inward lead cannot cross intervening rings.
+		for (const pad of [params.startPad, params.endPad]) {
+			if (pad)
+				outerRadiusMm = Math.min(outerRadiusMm, distance(center, pad.point) - padOuterRadius(pad) - params.minSpacingMm - params.lineWidthMm / 2);
+		}
+	}
 
 	const centerlineGapMm = Math.max(pitchMm, params.lineWidthMm);
-	const halfGapMm = centerlineGapMm / 2;
+	const ntcRadiusMm = Math.max(0, ...(params.ntcKeepouts ?? []).map((ntc) => {
+		const expansion = ntc.clearanceMm + params.minSpacingMm + params.lineWidthMm / 2;
+		return Math.hypot(Math.abs(ntc.center.x - center.x) + ntc.widthMm / 2 + expansion, Math.abs(ntc.center.y - center.y) + ntc.heightMm / 2 + expansion) + 0.05;
+	}));
+	const halfGapMm = Math.max(centerlineGapMm / 2, ntcRadiusMm);
 	const centerTurnRadiusMm = halfGapMm;
 	const sideRingCount = Math.floor((outerRadiusMm - centerTurnRadiusMm) / pitchMm);
 	const radiusCount = sideRingCount;
@@ -2552,9 +2594,6 @@ function buildCircularAreaPath(params: HeaterRouteParams, option: SpacingOption)
 	if (innerSideRadius - centerTurnRadiusMm < pitchMm - EPS) {
 		throw new Error('heater.error.noSpacingSolution');
 	}
-	const frame = circularLocalFrame(center, circularEntrySide(params, shape));
-	const localStart = frame.toLocal(params.startPoint);
-	const localEnd = frame.toLocal(params.endPoint);
 	const startSide: -1 | 1 = localStart.x <= localEnd.x ? -1 : 1;
 	const outerStartHalfGapMm = Math.min(Math.abs(localStart.x), Math.max(0, radii[0] - EPS));
 	const outerEndHalfGapMm = Math.min(Math.abs(localEnd.x), Math.max(0, radii[0] - EPS));
@@ -2595,6 +2634,10 @@ function buildCircularAreaPath(params: HeaterRouteParams, option: SpacingOption)
 	addPathPoint(localPoints, localEnd);
 
 	const points = localPoints.map(point => frame.fromLocal(point));
+	if (!segmentInsideShape(shape, points[0], points[1])
+		|| !segmentInsideShape(shape, points[points.length - 2], points[points.length - 1])) {
+		throw new Error('heater.error.noSpacingSolution');
+	}
 
 	if (points.length < 4) {
 		throw new Error('heater.error.noSpacingSolution');
@@ -2682,7 +2725,7 @@ function buildRouteForPlan(params: HeaterRouteParams, option: SpacingOption): He
 		valid: path.spacingMm > EPS,
 	};
 
-	return {
+	const route: HeaterRouteResult = {
 		segments,
 		topLayerSegments,
 		bottomLayerSegments,
@@ -2690,6 +2733,8 @@ function buildRouteForPlan(params: HeaterRouteParams, option: SpacingOption): He
 		spacingOption,
 		warnings: params.cornerStyle === 'arc' ? ['heater.warning.arcApproximation'] : [],
 	};
+	assertSerpentinePadClearance(params, route);
+	return route;
 }
 
 function buildCircularAreaRoute(params: HeaterRouteParams, option: SpacingOption): HeaterRouteResult {
@@ -2755,6 +2800,9 @@ function gridExpansionRoutingPadDiameter(): number {
 }
 
 function gridExpansionPadOuterRadius(pad: PadAnchor | undefined): number {
+	if (pad?.isExisting) {
+		return (pad.keepoutDiameterMm ?? gridExpansionPadDiameter(pad)) / 2;
+	}
 	const diameterMm = gridExpansionPadDiameter(pad);
 	const ringLineWidthMm = diameterMm < NARROW_PAD_DIAMETER_THRESHOLD_MM
 		? NARROW_PAD_RING_LINE_WIDTH_MM
@@ -2922,6 +2970,7 @@ function gridExpansionSizing(params: HeaterRouteParams, fixedSpacingMm?: number)
 		spacingMm,
 		pitchMm,
 		theoreticalLengthMm,
+		edgeClearanceMm: balancedLayout.edgeClearanceMm,
 	};
 }
 
@@ -3629,6 +3678,20 @@ function buildGridExpansionPath(params: HeaterRouteParams, pitchMm: number): Sca
 	if (!start || !end) {
 		throw new Error('heater.error.noSpacingSolution');
 	}
+	// Reserve the actual pad-to-grid lead before filling the remaining cells.
+	// The pad's circular keepout alone leaves other rows too close to this lead.
+	for (const [padPoint, cell, pad, dir] of [
+		[params.startPoint, start, params.startPad, startDir],
+		[params.endPoint, end, params.endPad, endDir],
+	] as const) {
+		const contact = { x: padPoint.x + dir.x * gridExpansionPadContactOffset(pad, params), y: padPoint.y + dir.y * gridExpansionPadContactOffset(pad, params) };
+		for (let r = 0; r < rows; r += 1) {
+			for (let c = 0; c < cols; c += 1) {
+				if (pointToSegmentDistance(gridToPoint({ c, r }), contact, gridToPoint(cell)) < pitchMm - EPS)
+					blocked[r][c] = true;
+			}
+		}
+	}
 	blocked[start.r][start.c] = false;
 	blocked[end.r][end.c] = false;
 
@@ -3642,7 +3705,15 @@ function buildGridExpansionPath(params: HeaterRouteParams, pitchMm: number): Sca
 	const visited = new Set([gridCellKey(start)]);
 	let path: GridCell[] | undefined;
 	let pathStrategy: 'dual-band-grid-inflation' | 'bfs-inflation' = 'bfs-inflation';
-	const combPath = buildColumnCombGridPath(blocked, start, end);
+	const candidateCombPath = buildColumnCombGridPath(blocked, start, end);
+	// Filtering blocked cells out of a comb can create jumps or revisit a
+	// connector. Reject that candidate and use the connected BFS inflation path.
+	const combPath = candidateCombPath
+		&& new Set(candidateCombPath.map(gridCellKey)).size === candidateCombPath.length
+		&& candidateCombPath.every((cell, index) => !blocked[cell.r][cell.c]
+			&& (index === 0 || adjacentGridCells(candidateCombPath[index - 1], cell)))
+		? candidateCombPath
+		: undefined;
 	if (combPath) {
 		path = combPath;
 		pathStrategy = 'dual-band-grid-inflation';
@@ -3789,6 +3860,13 @@ function buildGridExpansionPath(params: HeaterRouteParams, pitchMm: number): Sca
 			if (attachDistanceMm > maxAttachDistanceMm) {
 				return;
 			}
+			const retained = side === 'start'
+				? [candidate, ...pathPoints.slice(segmentIndex + 1)]
+				: [...pathPoints.slice(0, segmentIndex + 1), candidate];
+			if (!segmentInsideShape(shape, exit, candidate)
+				|| pathBlockedByOccupied([exit, candidate], occupiedSegments(retained), params, [candidate])) {
+				return;
+			}
 			const orderPenalty = side === 'start'
 				? segmentIndex * pitchMm * 0.05
 				: (pathPoints.length - segmentIndex) * pitchMm * 0.05;
@@ -3840,18 +3918,15 @@ function buildGridExpansionPath(params: HeaterRouteParams, pitchMm: number): Sca
 	};
 }
 
-function buildGridExpansionRoute(params: HeaterRouteParams, fixedSpacingMm?: number): HeaterRouteResult {
-	const sizing = gridExpansionSizing(
-		params,
-		fixedSpacingMm ?? (params.spacingMode === 'manual' ? params.manualSpacingMm : undefined),
-	);
-	const routingParams = normalizeRoutingParams({
+function buildGridExpansionRouteForSizing(params: HeaterRouteParams, sizing: GridExpansionSizing): HeaterRouteResult {
+	const routingParams = normalizeRoutingParams(withNtcRoutingHole({
 		...params,
+		marginMm: sizing.routingMarginMm ?? params.marginMm,
 		lineWidthMode: 'fixed',
 		lineWidthMm: sizing.traceWidthMm,
 		manualSpacingMm: sizing.spacingMm,
 		spacingMode: 'manual',
-	});
+	}, sizing.traceWidthMm, sizing.pitchMm / 2));
 	const targetPitchMm = sizing.pitchMm;
 	const path = buildGridExpansionPath(routingParams, targetPitchMm);
 	if (path.spacingMm + EPS < 0.25) {
@@ -3885,6 +3960,105 @@ function buildGridExpansionRoute(params: HeaterRouteParams, fixedSpacingMm?: num
 		spacingOption: option,
 		warnings: option.warnings,
 	};
+}
+
+function buildGridExpansionRoute(params: HeaterRouteParams, fixedSpacingMm?: number): HeaterRouteResult {
+	const spacing = fixedSpacingMm ?? (params.spacingMode === 'manual' ? params.manualSpacingMm : undefined);
+	const initialSizing = gridExpansionSizing(params, spacing);
+	const initial = buildGridExpansionRouteForSizing(params, initialSizing);
+	if (!params.customPadPositions && !params.useNtcKeepouts) {
+		return initial;
+	}
+	let initialValid = true;
+	try {
+		assertRouteClearance(initial.segments, initial.metrics.actualLineWidthMm, initial.metrics.wireSpacingMm);
+		assertNtcClearance(params, initial);
+		assertGridPlacementInvariants(params, initial);
+	}
+	catch {
+		initialValid = false;
+	}
+	// Explicitly locked width AND spacing are geometry requests, not an electrical
+	// degree of freedom. Never change either behind the caller's back.
+	if ((params.lineWidthMode === 'fixed' && spacing !== undefined)
+		|| (initialValid && Math.abs(initial.spacingOption.powerErrorRatio) <= 0.01)) {
+		return initial;
+	}
+	// Area/pitch is only an initial estimate. Pad corridors, reservations and
+	// rounded turns change the real resistance. Search distinct balanced layouts,
+	// retaining the fixed parameter and all existing clearance constraints.
+	const key = (sizing: GridExpansionSizing): string => `${sizing.traceWidthMm.toFixed(8)}:${sizing.pitchMm.toFixed(8)}:${sizing.edgeClearanceMm.toFixed(8)}`;
+	const candidates = new Map<string, GridExpansionSizing>();
+	const boardBounds = params.areaShape.bounds;
+	const maxExtraMargin = Math.min(boardBounds.width, boardBounds.height) / 8;
+	for (let index = -32; index <= 32; index += 1) {
+		for (let marginStep = 0; marginStep <= 6; marginStep += 1) {
+			try {
+				const routingMarginMm = params.marginMm + maxExtraMargin * marginStep / 6;
+				const sizing = gridExpansionSizing({ ...params, marginMm: routingMarginMm, targetPowerW: params.targetPowerW * 2 ** (index / 16) }, spacing);
+				sizing.routingMarginMm = routingMarginMm;
+				candidates.set(key(sizing), sizing);
+			}
+			catch {
+			// Some electrical estimates cannot satisfy the manufacturing limits.
+			}
+		}
+	}
+	candidates.delete(key(initialSizing));
+	const measured = [{ sizing: initialSizing, route: initial }];
+	const evaluated = new Set([key(initialSizing)]);
+	const shape = params.areaShape ?? rectToAreaShape(params.area);
+	const padSize = gridExpansionPadSizeMm(params);
+	const usableArea = (shape.bounds.width - 2 * params.marginMm) * (shape.bounds.height - 2 * params.marginMm) - 2 * padSize ** 2;
+	const initialK = usableArea * params.materialResistivity
+		/ (1000 * targetSingleLayerResistance(params) * params.materialThicknessMm * Math.max(1, params.groupCount));
+	const refine = (sizing: GridExpansionSizing, route: HeaterRouteResult): void => {
+		try {
+			const correctedK = sizing.traceWidthMm * sizing.pitchMm * params.targetPowerW / route.spacingOption.estimatedPowerW;
+			const next = gridExpansionSizing({ ...params, targetPowerW: params.targetPowerW * correctedK / initialK }, spacing);
+			if (!evaluated.has(key(next)))
+				candidates.set(key(next), next);
+		}
+		catch {
+			// Feedback can reach an infeasible manufacturing boundary.
+		}
+	};
+	refine(initialSizing, initial);
+	let best = initialValid ? initial : undefined;
+	for (let attempt = 0; attempt < 8 && candidates.size > 0; attempt += 1) {
+		const prediction = (sizing: GridExpansionSizing): number => {
+			const nearest = measured.reduce((a, b) => Math.abs(Math.log(a.sizing.pitchMm / sizing.pitchMm)) < Math.abs(Math.log(b.sizing.pitchMm / sizing.pitchMm)) ? a : b);
+			return nearest.route.spacingOption.estimatedPowerW
+				* sizing.traceWidthMm / nearest.sizing.traceWidthMm
+				* sizing.pitchMm / nearest.sizing.pitchMm
+				* ((boardBounds.width - 2 * nearest.sizing.edgeClearanceMm) * (boardBounds.height - 2 * nearest.sizing.edgeClearanceMm))
+				/ ((boardBounds.width - 2 * sizing.edgeClearanceMm) * (boardBounds.height - 2 * sizing.edgeClearanceMm));
+		};
+		const sizing = [...candidates.values()].sort((a, b) => Math.abs(prediction(a) - params.targetPowerW) - Math.abs(prediction(b) - params.targetPowerW))[0];
+		candidates.delete(key(sizing));
+		evaluated.add(key(sizing));
+		try {
+			const route = buildGridExpansionRouteForSizing(params, sizing);
+			assertRouteClearance(route.segments, route.metrics.actualLineWidthMm, route.metrics.wireSpacingMm);
+			assertNtcClearance(params, route);
+			assertGridPlacementInvariants(params, route);
+			measured.push({ sizing, route });
+			refine(sizing, route);
+			if (!best || Math.abs(route.spacingOption.powerErrorRatio) < Math.abs(best.spacingOption.powerErrorRatio)) {
+				best = route;
+			}
+			if (Math.abs(best.spacingOption.powerErrorRatio) <= 0.01) {
+				break;
+			}
+		}
+		catch {
+			// Invalid pad connections are not usable power-matching candidates.
+		}
+	}
+	if (!best) {
+		throw new Error('heater.error.noSpacingSolution');
+	}
+	return best;
 }
 
 function resistancePriorityRouteScore(params: HeaterRouteParams, route: HeaterRouteResult, materialIndex = 0): {
@@ -3953,9 +4127,10 @@ function isResistancePriority(params: HeaterRouteParams): boolean {
 /**
  * 给面板下拉项使用的轻量可用性检查，避免用户选择当前参数下无法布线的形态。
  */
-export function evaluateTraceShapeMode(params: HeaterRouteParams, mode: TraceShapeMode): TraceShapeAvailability {
+export function evaluateTraceShapeMode(input: HeaterRouteParams, mode: TraceShapeMode): TraceShapeAvailability {
+	const params = withoutInactiveNtcKeepouts(input);
 	if (mode === 'circular') {
-		const option = estimateCircularAreaOption(normalizeRoutingParams({ ...params, traceShapeMode: mode }));
+		const option = estimateCircularAreaOption(normalizeRoutingParams({ ...params, traceShapeMode: mode }), true);
 		return {
 			mode,
 			available: Boolean(option),
@@ -4005,7 +4180,7 @@ function generateManualRoute(params: HeaterRouteParams): HeaterRouteResult {
 			spacingMm: manualSpacingMm,
 			pitchMm: routingParams.lineWidthMm + manualSpacingMm,
 			valid: true,
-			warnings: ['heater.warning.arcApproximation'],
+			warnings: option.warnings,
 		});
 		route.warnings = [...new Set([...route.warnings, ...route.spacingOption.warnings])];
 		return route;
@@ -4050,7 +4225,8 @@ function generateManualRoute(params: HeaterRouteParams): HeaterRouteResult {
 /**
  * 统一归一化入口参数，例如固定自动线宽、把轻微越界的焊盘点吸附回板框边界。
  */
-export function prepareHeaterRouteParams(params: HeaterRouteParams): HeaterRouteParams {
+export function prepareHeaterRouteParams(input: HeaterRouteParams): HeaterRouteParams {
+	const params = withoutInactiveNtcKeepouts(input);
 	if (params.traceShapeMode === 'gridExpansion') {
 		const shape = params.areaShape ?? rectToAreaShape(params.area);
 		return {
@@ -4066,7 +4242,7 @@ export function prepareHeaterRouteParams(params: HeaterRouteParams): HeaterRoute
  * 电热膜走线生成主入口。
  * 自动模式优先根据优化目标选择面积覆盖或电阻优先路径，手动模式则尊重用户给定间距。
  */
-export function generateHeaterRoute(params: HeaterRouteParams): HeaterRouteResult {
+function generateHeaterRouteCore(params: HeaterRouteParams): HeaterRouteResult {
 	resetAStarProfileStats();
 	try {
 		if (params.traceShapeMode === 'gridExpansion') {
@@ -4143,4 +4319,19 @@ export function generateHeaterRoute(params: HeaterRouteParams): HeaterRouteResul
 	finally {
 		logAStarProfileStats('generateHeaterRoute');
 	}
+}
+
+export function generateHeaterRoute(input: HeaterRouteParams): HeaterRouteResult {
+	const params = withoutInactiveNtcKeepouts(input);
+	const errors = placementIssues(params);
+	if (errors.length > 0) {
+		throw new Error(errors[0]);
+	}
+	const routingParams = params.traceShapeMode === 'gridExpansion' || params.traceShapeMode === 'circular' ? params : withNtcRoutingHole(params);
+	const route = generateHeaterRouteCore(routingParams);
+	assertRouteClearance(route.segments, route.metrics.actualLineWidthMm, route.metrics.wireSpacingMm);
+	assertSerpentinePadClearance(params, route);
+	assertNtcClearance(params, route);
+	assertGridPlacementInvariants(params, route);
+	return route;
 }

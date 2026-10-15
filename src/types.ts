@@ -31,7 +31,7 @@ export type Orientation = 'horizontal' | 'vertical';
 export type CornerStyle = 'right-angle' | 'chamfer-45' | 'arc';
 export type CoolingScene = 'sealed' | 'natural' | 'forced-air';
 export type ProductType = 'pi' | 'silicone' | 'custom';
-export type MaterialPreset = 'cu-0.03' | 'cu-0.05' | 'sus304-0.03' | 'sus304-0.05' | 'fecral-0.03' | 'brass-0.03' | 'custom';
+export type MaterialPreset = 'cu' | 'sus304' | 'fecral' | 'brass' | 'constantan' | 'custom';
 export type AreaSource = 'default' | 'selected' | 'manual';
 
 export interface HeatingAreaShape {
@@ -48,6 +48,8 @@ export interface PadAnchor {
 	netName?: string;
 	layer?: string | number;
 	diameterMm?: number;
+	keepoutDiameterMm?: number;
+	isExisting?: boolean;
 	isRound?: boolean;
 }
 
@@ -68,6 +70,15 @@ export interface Segment {
 }
 
 export interface HeaterRouteParams {
+	customPadPositions?: boolean;
+	useNtcKeepouts?: boolean;
+	ntcKeepouts?: Array<{
+		primitiveId: string;
+		center: Point;
+		widthMm: number;
+		heightMm: number;
+		clearanceMm: number;
+	}>;
 	area: RectArea;
 	areaShape: HeatingAreaShape;
 	startPoint: Point;

@@ -222,16 +222,20 @@ function largestAreaShape(shapes: HeatingAreaShape[]): HeatingAreaShape | undefi
  */
 export async function readBoardOutlineAreaShape(): Promise<HeatingAreaShape | undefined> {
 	const [lines, arcs, polylines, regions] = await Promise.all([
-		readOptionalPrimitiveList(() => eda.pcb_PrimitiveLine.getAll(undefined, BOARD_OUTLINE_LINE_LAYER)),
-		readOptionalPrimitiveList(() => eda.pcb_PrimitiveArc.getAll(undefined, BOARD_OUTLINE_LINE_LAYER)),
-		readOptionalPrimitiveList(() => eda.pcb_PrimitivePolyline.getAll(undefined, BOARD_OUTLINE_LINE_LAYER)),
-		readOptionalPrimitiveList(() => eda.pcb_PrimitiveRegion.getAll(BOARD_OUTLINE_REGION_LAYER)),
+		// Some clients bind filtered polygon getters to the unfiltered index.
+		// Read complete collections and apply the layer filter locally.
+		readOptionalPrimitiveList(() => eda.pcb_PrimitiveLine.getAll()),
+		readOptionalPrimitiveList(() => eda.pcb_PrimitiveArc.getAll()),
+		readOptionalPrimitiveList(() => eda.pcb_PrimitivePolyline.getAll()),
+		readOptionalPrimitiveList(() => eda.pcb_PrimitiveRegion.getAll()),
 	]);
 	const shapes: HeatingAreaShape[] = [];
 	const lineSegments: LineSegment[] = [];
 
 	await withReadContext('parse board outline segments failed', async () => {
 		for (const primitive of [...lines, ...arcs] as ArcPrimitiveLike[]) {
+			if (primitive.getState_Layer?.() !== BOARD_OUTLINE_LINE_LAYER)
+				continue;
 			lineSegments.push(lineSegmentFromPrimitive(primitive));
 		}
 	});
@@ -241,6 +245,8 @@ export async function readBoardOutlineAreaShape(): Promise<HeatingAreaShape | un
 	}
 	await withReadContext('parse board outline polyline failed', async () => {
 		for (const primitive of polylines) {
+			if (primitive.getState_Layer() !== BOARD_OUTLINE_LINE_LAYER)
+				continue;
 			if (isGeneratedPadBoardOutlinePolyline(primitive)) {
 				continue;
 			}
@@ -252,7 +258,9 @@ export async function readBoardOutlineAreaShape(): Promise<HeatingAreaShape | un
 	});
 	await withReadContext('parse board outline region failed', async () => {
 		for (const primitive of regions) {
-			for (const source of normalizeComplexPolygonSource(primitive.getState_ComplexPolygon() as unknown as PolygonSource | PolygonSource[])) {
+			if (primitive.getState_Layer() !== BOARD_OUTLINE_REGION_LAYER)
+				continue;
+			for (const source of normalizeComplexPolygonSource(primitive.getState_ComplexPolygon().getSource() as unknown as PolygonSource | PolygonSource[])) {
 				const ring = parsePolygonSource(source);
 				if (ring.length >= 4) {
 					shapes.push(areaShapeFromRing(ring, 'selected'));

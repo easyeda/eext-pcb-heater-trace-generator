@@ -1,5 +1,6 @@
 import type { HeaterRouteParams, ValidationIssue } from './types';
 import { effectiveBounds, heatingAreaMm2, normalizeBounds } from './geometry';
+import { placementIssues } from './placement';
 
 function isPositive(value: number): boolean {
 	return Number.isFinite(value) && value > 0;
@@ -73,6 +74,9 @@ export function validateParams(params: HeaterRouteParams): ValidationIssue[] {
 		}
 	}
 
+	if (shape?.rings.length) {
+		issues.push(...placementIssues(params).map(messageKey => ({ messageKey, level: 'error' as const })));
+	}
 	return issues;
 }
 
