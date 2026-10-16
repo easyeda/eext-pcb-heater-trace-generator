@@ -4338,7 +4338,7 @@ function solveLineWidthForResistanceCandidate(
 	const startedAt = performance.now();
 	const range = productLineWidthRange(params);
 	const targetResistanceOhm = resistanceFromPower(params.voltageV, params.targetPowerW);
-	if (params.customPadPositions && params.traceShapeMode !== 'gridExpansion') {
+	if ((params.customPadPositions || params.useNtcKeepouts) && params.traceShapeMode !== 'gridExpansion') {
 		const candidateParams = materialParams(params, material);
 		const initialWidth = prioritizedLineWidthCandidates(params, material)[0] ?? range.min;
 		const fit = fitExistingPadPower(candidateParams, range.min, range.max, initialWidth);
@@ -5046,7 +5046,7 @@ function compareMaterialCandidates(
 		evaluateRemainingStandardWidths,
 		refineWithBinarySearch,
 	});
-	if (virtualRoutes || params.customPadPositions) {
+	if (virtualRoutes || params.customPadPositions || (params.traceShapeMode !== 'gridExpansion' && params.useNtcKeepouts)) {
 		const solvedCandidates = solveLineWidthMaterialCandidate(params, baseIssues, material, virtualRoutes);
 		if (solvedCandidates.some(candidate => candidate.calculation)) {
 			const best = chooseBestMaterialCandidate(solvedCandidates);
@@ -5281,10 +5281,10 @@ async function waitForCalculationIdle(): Promise<void> {
 	return waitForCalculationIdle();
 }
 
-async function getCalculationForCurrentParams(loadingButtonId?: string): Promise<CalculationResult | undefined> {
+async function getCalculationForCurrentParams(loadingButtonId?: string, existingBoardPrepared = false): Promise<CalculationResult | undefined> {
 	cancelScheduledCalculationRefresh();
 	await waitForCalculationIdle();
-	if (setupModeValue() !== 'auto') {
+	if (setupModeValue() !== 'auto' && !existingBoardPrepared) {
 		const prepared = await prepareExistingBoardForGenerate();
 		if (!prepared) {
 			return undefined;
@@ -5569,7 +5569,8 @@ async function loadBoardAndPadsFromCanvas(showLoadedToast: boolean): Promise<Hea
 			netName: netNameFromVoltage(base.voltageV),
 		};
 		applyParamsToForm(next);
-		lastRefreshCache = undefined;
+		if (paramsCacheKey(next) !== paramsCacheKey(base))
+			lastRefreshCache = undefined;
 		currentTraceShapeAvailability = updateTraceShapeOptions(next);
 		renderIssues([]);
 		setStaleStatus();
@@ -6126,7 +6127,7 @@ async function handleGenerate(): Promise<void> {
 			return;
 		}
 		profileLog('handleGenerate:getCalculation:start');
-		const calculation = await getCalculationForCurrentParams('generateRoute');
+		const calculation = await getCalculationForCurrentParams('generateRoute', Boolean(existingPreparedParams));
 		profileLog('handleGenerate:getCalculation:done', {
 			hasCalculation: Boolean(calculation),
 			resistanceOhm: calculation ? round(calculation.electrical.equivalentResistanceOhm, 2) : undefined,

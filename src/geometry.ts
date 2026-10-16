@@ -29,9 +29,10 @@ import {
 	targetLineLength,
 	targetLineLengthFromResistance,
 } from './electrical';
+import { MinHeap } from './minHeap';
 import { assertSerpentinePadClearance, separateSerpentinePadCopper } from './padClearance';
 import { assertGridPlacementInvariants, assertNtcClearance, padOuterRadius, placementIssues, withNtcRoutingHole, withoutInactiveNtcKeepouts } from './placement';
-import { assertRouteClearance } from './routeClearance';
+import { assertRouteClearance, routeCopperSpacing } from './routeClearance';
 
 const EPS = 0.000001;
 const BOUNDARY_EPS = 0.01;
@@ -184,6 +185,7 @@ interface GridNode {
 	f: number;
 	key: string;
 	parent?: string;
+	order: number;
 }
 
 interface PadKeepout {
@@ -621,6 +623,37 @@ function pointBlockedByOccupied(point: Point, occupied: Segment[], params: Heate
 	}
 	const clearance = centerlineClearanceMm(params);
 	return occupied.some(segment => pointToSegmentDistance(point, segment.start, segment.end) < clearance);
+}
+
+function occupiedSegmentsNearPoint(occupied: Segment[], clearance: number): (point: Point) => Segment[] {
+	if (occupied.length < 16)
+		return () => occupied;
+	const buckets = new Map<string, Segment[]>();
+	const longSegments: Segment[] = [];
+	for (const segment of occupied) {
+		const left = Math.floor((Math.min(segment.start.x, segment.end.x) - clearance) / clearance);
+		const right = Math.floor((Math.max(segment.start.x, segment.end.x) + clearance) / clearance);
+		const top = Math.floor((Math.min(segment.start.y, segment.end.y) - clearance) / clearance);
+		const bottom = Math.floor((Math.max(segment.start.y, segment.end.y) + clearance) / clearance);
+		if ((right - left + 1) * (bottom - top + 1) > 256) {
+			longSegments.push(segment);
+			continue;
+		}
+		for (let x = left; x <= right; x += 1) {
+			for (let y = top; y <= bottom; y += 1) {
+				const key = `${x},${y}`;
+				const bucket = buckets.get(key);
+				if (bucket)
+					bucket.push(segment);
+				else
+					buckets.set(key, [segment]);
+			}
+		}
+	}
+	return (point) => {
+		const nearby = buckets.get(`${Math.floor(point.x / clearance)},${Math.floor(point.y / clearance)}`) ?? [];
+		return longSegments.length ? [...nearby, ...longSegments] : nearby;
+	};
 }
 
 function segmentTouchesPoint(segment: Segment, point: Point): boolean {
@@ -1653,21 +1686,26 @@ function findAStarConnector(
 	const startKey = gridKey(startGrid.x, startGrid.y);
 	const endKey = gridKey(endGrid.x, endGrid.y);
 	const open = new Map<string, GridNode>();
+	const frontier = new MinHeap<GridNode>((a, b) => a.f - b.f || a.order - b.order);
+	let insertionOrder = 0;
+	// Geometry and occupied copper are immutable during this connector search.
+	// A grid point can be approached from four neighbors; classify it only once.
+	const blocked = new Uint8Array((maxX + 1) * (maxY + 1));
+	const nearbyOccupied = occupiedSegmentsNearPoint(occupied, centerlineClearanceMm(params));
 	const seen = new Map<string, GridNode>();
 	const closed = new Set<string>();
 	const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 	const heuristic = (x: number, y: number) => Math.hypot(x - endGrid.x, y - endGrid.y);
 
-	open.set(startKey, { ...startGrid, g: 0, f: heuristic(startGrid.x, startGrid.y), key: startKey });
+	open.set(startKey, { ...startGrid, g: 0, f: heuristic(startGrid.x, startGrid.y), key: startKey, order: insertionOrder++ });
 	seen.set(startKey, open.get(startKey)!);
+	frontier.push(open.get(startKey)!);
 
 	for (let iterations = 0; open.size > 0 && iterations < 30000; iterations += 1) {
 		let current: GridNode | undefined;
-		for (const node of open.values()) {
-			if (!current || node.f < current.f) {
-				current = node;
-			}
-		}
+		do {
+			current = frontier.pop();
+		} while (current && open.get(current.key) !== current);
 		if (!current) {
 			break;
 		}
@@ -1687,23 +1725,27 @@ function findAStarConnector(
 			if (closed.has(nextKey)) {
 				continue;
 			}
-			const point = {
-				x: bounds.left + nextX * step,
-				y: bounds.top + nextY * step,
-			};
-			if (nextKey !== endKey && !pointInShapeOrBoundary(shape, point)) {
-				continue;
-			}
-			if (nextKey !== endKey && keepouts.some(keepout => pointInsidePadKeepout(point, keepout, [start, end]))) {
-				continue;
-			}
-			if (nextKey !== endKey && pointBlockedByOccupied(point, occupied, params, start, end)) {
-				continue;
-			}
 			const moveCost = Math.hypot(dx, dy);
 			const g = current.g + moveCost;
 			const existing = seen.get(nextKey);
 			if (existing && g >= existing.g) {
+				continue;
+			}
+			const point = {
+				x: bounds.left + nextX * step,
+				y: bounds.top + nextY * step,
+			};
+			const cellIndex = nextY * (maxX + 1) + nextX;
+			if (blocked[cellIndex] === 0) {
+				blocked[cellIndex] = nextKey !== endKey && (
+					!pointInShapeOrBoundary(shape, point)
+					|| keepouts.some(keepout => pointInsidePadKeepout(point, keepout, [start, end]))
+					|| pointBlockedByOccupied(point, nearbyOccupied(point), params, start, end)
+				)
+					? 2
+					: 1;
+			}
+			if (blocked[cellIndex] === 2) {
 				continue;
 			}
 			const node = {
@@ -1713,9 +1755,11 @@ function findAStarConnector(
 				f: g + heuristic(nextX, nextY),
 				key: nextKey,
 				parent: current.key,
+				order: existing?.order ?? insertionOrder++,
 			};
 			seen.set(nextKey, node);
 			open.set(nextKey, node);
+			frontier.push(node);
 		}
 	}
 	return undefined;
@@ -1773,12 +1817,30 @@ function safePadChannelConnectorPath(
 	const via = padAtStart
 		? { x: start.x, y: end.y }
 		: { x: end.x, y: start.y };
-	const path = distance(via, start) <= EPS || distance(via, end) <= EPS
+	let path = distance(via, start) <= EPS || distance(via, end) <= EPS
 		? [start, end]
 		: [start, via, end];
-	const allowedPadConnectionPoints = distance(via, start) <= EPS || distance(via, end) <= EPS
-		? [start, end]
-		: [start, via, end];
+	if (params.traceShapeMode === 'serpentine' && params.useNtcKeepouts) {
+		const padPoint = padAtStart ? start : end;
+		const routePoint = padAtStart ? end : start;
+		const side = nearestSide(shape.bounds, padPoint);
+		const otherPad = padAtStart ? params.endPoint : params.startPoint;
+		const tangent = (point: Point) => side === 'left' || side === 'right' ? point.y : point.x;
+		const otherAxis = tangent(otherPad);
+		const crossesOtherPad = otherAxis > Math.min(tangent(padPoint), tangent(routePoint)) + EPS
+			&& otherAxis < Math.max(tangent(padPoint), tangent(routePoint)) - EPS;
+		const pitch = params.lineWidthMm + Math.max(params.minSpacingMm, preferredWireSpacingMm(params));
+		const offset = (ntcPadChannelOffsetMm(params) + (crossesOtherPad ? pitch : 0)) * (side === 'left' || side === 'top' ? 1 : -1);
+		const stub = side === 'left' || side === 'right'
+			? { x: padPoint.x + offset, y: padPoint.y }
+			: { x: padPoint.x, y: padPoint.y + offset };
+		const rail = side === 'left' || side === 'right'
+			? { x: stub.x, y: routePoint.y }
+			: { x: routePoint.x, y: stub.y };
+		path = padAtStart ? [start, stub, rail, end] : [start, rail, stub, end];
+		path = path.filter((point, index) => !index || distance(point, path[index - 1]) > EPS);
+	}
+	const allowedPadConnectionPoints = path;
 	const blockedKeepouts = keepouts.filter(keepout => distance(keepout.center, padAtStart ? start : end) > EPS);
 	const inside = path.slice(1).every((point, index) => segmentInsideShape(shape, path[index], point));
 	if (
@@ -1789,6 +1851,11 @@ function safePadChannelConnectorPath(
 		return path;
 	}
 	return safeConnectorPath(shape, start, end, params, occupied, blockedKeepouts);
+}
+
+function ntcPadChannelOffsetMm(params: HeaterRouteParams): number {
+	const padRadius = Math.max(0, ...[params.startPad, params.endPad].map(pad => pad ? padOuterRadius(pad) : 0));
+	return padRadius + params.lineWidthMm / 2 + Math.max(params.minSpacingMm, preferredWireSpacingMm(params)) + 0.01;
 }
 
 function addPathPoint(points: Point[], point: Point): void {
@@ -1823,13 +1890,14 @@ function chooseRowCandidate(
 	params: HeaterRouteParams,
 	forcePadChannelConnector: boolean,
 	keepouts: PadKeepout[] = [],
+	strictDirection = false,
 ): RowCandidate | undefined {
 	const occupied = occupiedSegments(scanPath.slice(0, -1));
 	const candidates: RowCandidate[] = [];
 	const { forward, ordered } = orderedRow(row, rowIndex, fromRight);
 	for (const interval of ordered) {
 		const primary = rowSegmentPoints(interval, forward);
-		const variants = [primary, { start: primary.end, end: primary.start }];
+		const variants = strictDirection ? [primary] : [primary, { start: primary.end, end: primary.start }];
 		for (const variant of variants) {
 			const connector = forcePadChannelConnector
 				? safePadChannelConnectorPath(shape, current, variant.start, params, occupied, true, keepouts)
@@ -1867,6 +1935,7 @@ function buildContinuousSerpentinePath(
 	orientation: Orientation,
 	usePadChannelConnectors: boolean,
 	keepouts: PadKeepout[] = [],
+	forceFirstDirection = false,
 ): Point[] {
 	const start = toScanPoint(params.startPoint, orientation);
 	const end = toScanPoint(params.endPoint, orientation);
@@ -1875,7 +1944,8 @@ function buildContinuousSerpentinePath(
 	let bestCompleted: CandidateScanPath | undefined;
 	const sameSideEndSide = nearestSide(shape.bounds, end);
 	const sameSideStartSide = nearestSide(shape.bounds, start);
-	const maxEndPadAxisDistance = (params.lineWidthMm + preferredWireSpacingMm(params)) * 1.5;
+	const maxEndPadAxisDistance = (params.lineWidthMm + preferredWireSpacingMm(params)) * 1.5
+		+ (params.traceShapeMode === 'serpentine' && params.useNtcKeepouts ? ntcPadChannelOffsetMm(params) + params.lineWidthMm + params.minSpacingMm : 0);
 	const rememberCompletion = (completedRows: number) => {
 		if (
 			usePadChannelConnectors
@@ -1917,6 +1987,7 @@ function buildContinuousSerpentinePath(
 			params,
 			usePadChannelConnectors && points.length === 1,
 			keepouts,
+			forceFirstDirection && points.length === 1,
 		);
 		if (!candidate) {
 			throw new Error('heater.error.noSpacingSolution');
@@ -1940,6 +2011,12 @@ function scanPathScore(params: HeaterRouteParams, points: Point[]): number {
 	return lengthMm;
 }
 
+function splitScanCut(rows: ScanInterval[][]): number | undefined {
+	const cuts = rows.filter(row => row.length > 1).flatMap(row => row.slice(1).map((interval, index) =>
+		(row[index].endX + interval.startX) / 2));
+	return cuts.sort((a, b) => a - b)[Math.floor(cuts.length / 2)];
+}
+
 function buildBestContinuousSerpentinePath(
 	rows: ScanInterval[][],
 	shape: HeatingAreaShape,
@@ -1948,6 +2025,37 @@ function buildBestContinuousSerpentinePath(
 	usePadChannelConnectors: boolean,
 	keepouts: PadKeepout[] = [],
 ): Point[] {
+	// A hole can split a scan line into several intervals. Route each vertical
+	// strip separately so choosing the nearest interval cannot discard its peer.
+	const cut = splitScanCut(rows);
+	if (cut !== undefined) {
+		const pitch = Math.min(...rows.slice(1).map((row, index) => Math.abs(row[0].y - rows[index][0].y)).filter(step => step > EPS));
+		const halfPitch = pitch / 2;
+		params = { ...params, minSpacingMm: Math.max(params.minSpacingMm, pitch - params.lineWidthMm) };
+		const strips = [-1, 1].map(side => rows.map(row => row.flatMap((interval) => {
+			const startX = side < 0 ? interval.startX : Math.max(interval.startX, cut + halfPitch);
+			const endX = side < 0 ? Math.min(interval.endX, cut - halfPitch) : interval.endX;
+			return endX - startX > params.lineWidthMm ? [{ ...interval, startX, endX }] : [];
+		})).filter(row => row.length));
+		if (strips.every(strip => strip.every(row => row.length === 1))) {
+			for (const stripOrder of [strips, [...strips].reverse()]) {
+				for (const reverse of [false, true]) {
+					const first = reverse ? [...stripOrder[0]].reverse() : stripOrder[0];
+					const second = reverse ? stripOrder[1] : [...stripOrder[1]].reverse();
+					for (const startRight of [false, true]) {
+						try {
+							const points = buildContinuousSerpentinePath([...first, ...second], startRight, shape, params, orientation, usePadChannelConnectors, keepouts, true);
+							if (routeCopperSpacing(occupiedSegments(points), params.lineWidthMm, params.minSpacingMm) + 0.001 < params.minSpacingMm)
+								continue;
+							return points;
+						}
+						catch { /* Try the other strip traversal. */ }
+					}
+				}
+			}
+		}
+		throw new Error('heater.error.noSpacingSolution');
+	}
 	const startBiasedRows = orderedRowsForStart(rows, params, shape, orientation);
 	const fromRight = startFromRightSide(params, shape, orientation);
 	const rowOrders = [
@@ -2206,11 +2314,26 @@ function buildScanPath(params: HeaterRouteParams, orientation: Orientation, coun
 	const pitchMm = pitchOverrideMm && pitchOverrideMm > EPS
 		? pitchOverrideMm
 		: edgeBalancedPitch(params, shape.bounds.height, count);
+	if (reserve && params.traceShapeMode === 'serpentine' && params.useNtcKeepouts && reserve.lineMm !== undefined) {
+		const side = reserve.crossSide ?? reserve.intervalSide;
+		const offset = ntcPadChannelOffsetMm({ ...scanParams, minSpacingMm: Math.max(scanParams.minSpacingMm, pitchMm - params.lineWidthMm) });
+		reserve.lineMm += (side === 'top' || side === 'left' ? 1 : -1) * offset;
+		reserve.widthMm += offset;
+	}
 	const inset = edgeBalancedInset(params, pitchMm);
 	const keepouts = scanParams.startPad || scanParams.endPad
 		? padKeepouts(scanParams, shape, pitchMm + centerlineClearanceMm(scanParams))
 		: [];
-	const rows = scanRows(shape, count, inset, reserve, pitchOverrideMm, keepouts);
+	let rows = scanRows(shape, count, inset, reserve, pitchOverrideMm, keepouts);
+	const cut = splitScanCut(rows);
+	if (reserve?.crossSide && params.traceShapeMode === 'serpentine' && params.useNtcKeepouts && reserve.lineMm !== undefined
+		&& cut !== undefined && (cut < Math.min(scanParams.startPoint.x, scanParams.endPoint.x) || cut > Math.max(scanParams.startPoint.x, scanParams.endPoint.x))) {
+		// When both pads lie in one strip, one return lead must pass the other
+		// pad. Give it a separate rail instead of crossing that pad's lead.
+		reserve.lineMm += reserve.crossSide === 'top' ? pitchMm : -pitchMm;
+		reserve.widthMm += pitchMm;
+		rows = scanRows(shape, count, inset, reserve, pitchOverrideMm, keepouts);
+	}
 	if (rows.length === 0) {
 		throw new Error('heater.error.noSpacingSolution');
 	}
@@ -2496,22 +2619,6 @@ function _circularLocalEndpointFromPad(
 	};
 }
 
-function appendCircularSideArc(
-	points: Point[],
-	radiusMm: number,
-	sideSign: -1 | 1,
-	fromVertical: 'top' | 'bottom',
-	toVertical: 'top' | 'bottom',
-	halfGapMm: number,
-): void {
-	const center = { x: 0, y: 0 };
-	const start = circularLocalEndpointAtGap(sideSign, fromVertical, radiusMm, halfGapMm);
-	const end = circularLocalEndpointAtGap(sideSign, toVertical, radiusMm, halfGapMm);
-	addPathPoint(points, start);
-	const clockwise = (sideSign < 0 && fromVertical === 'bottom') || (sideSign > 0 && fromVertical === 'top');
-	appendArcPoints(points, center, radiusMm, pointAngle(center, start), pointAngle(center, end), clockwise);
-}
-
 function appendCircularSideArcWithGaps(
 	points: Point[],
 	radiusMm: number,
@@ -2574,13 +2681,40 @@ function buildCircularAreaPath(params: HeaterRouteParams, option: SpacingOption)
 	}
 
 	const centerlineGapMm = Math.max(pitchMm, params.lineWidthMm);
-	const ntcRadiusMm = Math.max(0, ...(params.ntcKeepouts ?? []).map((ntc) => {
-		const expansion = ntc.clearanceMm + params.minSpacingMm + params.lineWidthMm / 2;
-		return Math.hypot(Math.abs(ntc.center.x - center.x) + ntc.widthMm / 2 + expansion, Math.abs(ntc.center.y - center.y) + ntc.heightMm / 2 + expansion) + 0.05;
-	}));
-	const halfGapMm = Math.max(centerlineGapMm / 2, ntcRadiusMm);
-	const centerTurnRadiusMm = halfGapMm;
-	const sideRingCount = Math.floor((outerRadiusMm - centerTurnRadiusMm) / pitchMm);
+	const localBoxes = (params.ntcKeepouts ?? []).map((ntc) => {
+		const expansion = ntc.clearanceMm + params.minSpacingMm + params.lineWidthMm / 2 + 0.05;
+		const corners = [-1, 1].flatMap(x => [-1, 1].map(y => frame.toLocal({
+			x: ntc.center.x + x * (ntc.widthMm / 2 + expansion),
+			y: ntc.center.y + y * (ntc.heightMm / 2 + expansion),
+		})));
+		const box = { left: Math.min(...corners.map(p => p.x)), right: Math.max(...corners.map(p => p.x)), top: Math.min(...corners.map(p => p.y)), bottom: Math.max(...corners.map(p => p.y)) };
+		return box;
+	});
+	// Automatic terminals may end up inside the circular body after a board
+	// resize or a width solve. Reserve their entry corridors locally; otherwise
+	// the outward terminal lead cuts across the intermediate rings.
+	const automaticLeadBoxes = params.customPadPositions
+		? []
+		: [params.startPad, params.endPad].flatMap((pad) => {
+				if (!pad)
+					return [];
+				const point = frame.toLocal(pad.point);
+				const clearance = padOuterRadius(pad) + Math.max(params.minSpacingMm, spacingMm) + params.lineWidthMm / 2 + 0.05;
+				if (point.y <= 0 || distance(center, pad.point) - clearance > outerRadiusMm)
+					return [];
+				return [{ left: point.x - clearance, right: point.x + clearance, top: point.y - clearance, bottom: outerRadiusMm + clearance }];
+			});
+	const routingBoxes = [...localBoxes, ...automaticLeadBoxes];
+	let centerTurnRadiusMm = centerlineGapMm / 2;
+	// Only reservations intersecting the center turn enlarge the inner radius.
+	for (const box of localBoxes) {
+		const nearestRadius = Math.hypot(Math.max(box.left, 0, -box.right), Math.max(box.top, 0, -box.bottom));
+		if (nearestRadius <= centerTurnRadiusMm) {
+			centerTurnRadiusMm = Math.max(centerTurnRadiusMm, Math.hypot(Math.max(Math.abs(box.left), Math.abs(box.right)), Math.max(Math.abs(box.top), Math.abs(box.bottom))));
+		}
+	}
+	const innerBodyRadiusMm = centerTurnRadiusMm;
+	const sideRingCount = Math.floor((outerRadiusMm - innerBodyRadiusMm) / pitchMm);
 	const radiusCount = sideRingCount;
 	if (radiusCount < 2) {
 		throw new Error('heater.error.noSpacingSolution');
@@ -2588,8 +2722,36 @@ function buildCircularAreaPath(params: HeaterRouteParams, option: SpacingOption)
 
 	const radii = Array.from(
 		{ length: radiusCount },
-		(_, index) => centerTurnRadiusMm + pitchMm * (radiusCount - index),
+		(_, index) => localBoxes.length ? outerRadiusMm - pitchMm * index : innerBodyRadiusMm + pitchMm * (radiusCount - index),
 	);
+	const ringGap = (index: number, end: 'top' | 'bottom'): number => {
+		// Preserve the original circular geometry when no reservation is enabled.
+		if (!routingBoxes.length)
+			return centerlineGapMm / 2;
+		const pair = end === 'top' ? index - index % 2 : index % 2 ? index : index - 1;
+		if (pair < 0)
+			return centerlineGapMm / 2;
+		if (pair + 1 >= radii.length)
+			return centerTurnRadiusMm;
+		const inner = radii[pair + 1];
+		const outer = radii[pair];
+		let angle = Math.asin(Math.min(1, centerlineGapMm / 2 / inner));
+		for (const box of routingBoxes) {
+			const near = Math.max(0, end === 'top' ? -box.bottom : box.top);
+			const far = end === 'top' ? -box.top : box.bottom;
+			const maxX = Math.max(Math.abs(box.left), Math.abs(box.right));
+			const minX = Math.max(0, box.left, -box.right);
+			if (far <= 0 || Math.hypot(minX, near) > outer || Math.hypot(maxX, far) < inner)
+				continue;
+			// Maximum angle occupied by the box within this pair's annulus.
+			const radius = Math.min(outer, Math.max(inner, Math.hypot(maxX, near)));
+			const x = Math.min(maxX, Math.sqrt(Math.max(0, radius * radius - near * near)));
+			angle = Math.max(angle, Math.asin(Math.min(1, x / radius)));
+		}
+		// Both endpoints of a foldback share an angle. Its radial connector
+		// cannot cut inside another ring or reduce its centerline spacing.
+		return radii[index] * Math.sin(angle);
+	};
 	const innerSideRadius = radii[radii.length - 1];
 	if (innerSideRadius - centerTurnRadiusMm < pitchMm - EPS) {
 		throw new Error('heater.error.noSpacingSolution');
@@ -2603,34 +2765,34 @@ function buildCircularAreaPath(params: HeaterRouteParams, option: SpacingOption)
 
 	addPathPoint(localPoints, localStart);
 	addPathPoint(localPoints, circularLocalEndpointAtGap(side, 'bottom', radii[0], outerStartHalfGapMm));
-	appendCircularSideArcWithGaps(localPoints, radii[0], side, 'bottom', 'top', outerStartHalfGapMm, halfGapMm);
+	appendCircularSideArcWithGaps(localPoints, radii[0], side, 'bottom', 'top', outerStartHalfGapMm, ringGap(0, 'top'));
 	vertical = 'top';
 	if (radii.length > 1) {
-		addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[1], halfGapMm));
+		addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[1], ringGap(1, vertical)));
 	}
 	for (let index = 1; index < radii.length; index += 1) {
 		const radiusMm = radii[index];
 		const nextVertical: 'top' | 'bottom' = vertical === 'bottom' ? 'top' : 'bottom';
-		appendCircularSideArc(localPoints, radiusMm, side, vertical, nextVertical, halfGapMm);
+		appendCircularSideArcWithGaps(localPoints, radiusMm, side, vertical, nextVertical, ringGap(index, vertical), ringGap(index, nextVertical));
 		vertical = nextVertical;
 		if (index < radii.length - 1) {
-			addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[index + 1], halfGapMm));
+			addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[index + 1], ringGap(index + 1, vertical)));
 		}
 	}
 	side = -side as -1 | 1;
 	appendCircularCenterTurn(localPoints, -side as -1 | 1, vertical, centerTurnRadiusMm);
-	addPathPoint(localPoints, circularLocalEndpoint(side, vertical, innerSideRadius, halfGapMm));
+	addPathPoint(localPoints, circularLocalEndpoint(side, vertical, innerSideRadius, ringGap(radii.length - 1, vertical)));
 	for (let index = radii.length - 1; index >= 1; index -= 1) {
 		const radiusMm = radii[index];
 		const nextVertical: 'top' | 'bottom' = vertical === 'bottom' ? 'top' : 'bottom';
-		appendCircularSideArc(localPoints, radiusMm, side, vertical, nextVertical, halfGapMm);
+		appendCircularSideArcWithGaps(localPoints, radiusMm, side, vertical, nextVertical, ringGap(index, vertical), ringGap(index, nextVertical));
 		vertical = nextVertical;
 		if (index > 1) {
-			addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[index - 1], halfGapMm));
+			addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[index - 1], ringGap(index - 1, vertical)));
 		}
 	}
-	addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[0], halfGapMm));
-	appendCircularSideArcWithGaps(localPoints, radii[0], side, vertical, 'bottom', halfGapMm, outerEndHalfGapMm);
+	addPathPoint(localPoints, circularLocalEndpoint(side, vertical, radii[0], ringGap(0, vertical)));
+	appendCircularSideArcWithGaps(localPoints, radii[0], side, vertical, 'bottom', ringGap(0, vertical), outerEndHalfGapMm);
 	addPathPoint(localPoints, localEnd);
 
 	const points = localPoints.map(point => frame.fromLocal(point));
@@ -2734,6 +2896,10 @@ function buildRouteForPlan(params: HeaterRouteParams, option: SpacingOption): He
 		warnings: params.cornerStyle === 'arc' ? ['heater.warning.arcApproximation'] : [],
 	};
 	assertSerpentinePadClearance(params, route);
+	if (params.useNtcKeepouts) {
+		assertRouteClearance(route.segments, route.metrics.actualLineWidthMm, route.metrics.wireSpacingMm);
+		assertNtcClearance(params, route);
+	}
 	return route;
 }
 
@@ -4327,7 +4493,13 @@ export function generateHeaterRoute(input: HeaterRouteParams): HeaterRouteResult
 	if (errors.length > 0) {
 		throw new Error(errors[0]);
 	}
-	const routingParams = params.traceShapeMode === 'gridExpansion' || params.traceShapeMode === 'circular' ? params : withNtcRoutingHole(params);
+	let routingParams = params.traceShapeMode === 'gridExpansion' || params.traceShapeMode === 'circular' ? params : withNtcRoutingHole(params);
+	if (params.traceShapeMode === 'serpentine' && params.useNtcKeepouts && !params.forcedOrientation) {
+		const side = nearestSide(params.areaShape.bounds, params.startPoint);
+		if (side === nearestSide(params.areaShape.bounds, params.endPoint)) {
+			routingParams = { ...routingParams, forcedOrientation: side === 'left' || side === 'right' ? 'vertical' : 'horizontal' };
+		}
+	}
 	const route = generateHeaterRouteCore(routingParams);
 	assertRouteClearance(route.segments, route.metrics.actualLineWidthMm, route.metrics.wireSpacingMm);
 	assertSerpentinePadClearance(params, route);
