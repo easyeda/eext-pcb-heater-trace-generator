@@ -25,6 +25,7 @@ import { fitExistingPadPower } from '../src/existingPadPower';
 import { areaShapeFromRing, evaluateTraceShapeMode, generateHeaterRoute, prepareHeaterRouteParams, rectToAreaShape } from '../src/geometry';
 import { assertSerpentinePadClearance } from '../src/padClearance';
 import {
+	assignExistingPadNets,
 	confirmDialog,
 	createAutoBoardSetup,
 	createPadRings,
@@ -5596,6 +5597,7 @@ async function prepareExistingBoardForGenerate(): Promise<HeaterRouteParams | un
 
 async function commitExistingPadRings(params: HeaterRouteParams): Promise<string[]> {
 	if (params.customPadPositions) {
+		await assignExistingPadNets([params.startPad, params.endPad].filter((pad): pad is PadAnchor => Boolean(pad)), params.netName);
 		return [];
 	}
 	const pads = [params.startPad, params.endPad].filter((pad): pad is PadAnchor => Boolean(pad));

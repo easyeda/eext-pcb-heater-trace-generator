@@ -5520,6 +5520,24 @@ var edaEsbuildExportName = (() => {
 
   // src/pcb/pads.ts
   var DEFAULT_PAD_DRILL_MM2 = 1;
+  async function assignExistingPadNets(pads, netName) {
+    await assertPcbDocument();
+    const existingPads = pads.filter((pad) => pad.isExisting);
+    const primitives = await Promise.all(existingPads.map((pad) => eda.pcb_PrimitivePad.get(pad.primitiveId)));
+    if (primitives.some((pad) => !pad)) {
+      throw new Error("heater.error.placementChanged");
+    }
+    for (const [index, primitive] of primitives.entries()) {
+      if (primitive.getState_Net() !== netName) {
+        await primitive.toAsync().setState_Net(netName).done();
+        const updated = await eda.pcb_PrimitivePad.get(existingPads[index].primitiveId);
+        if (updated?.getState_Net() !== netName) {
+          throw new Error("heater.error.placementChanged");
+        }
+      }
+      existingPads[index].netName = netName;
+    }
+  }
   async function createRoundPad(pad, netName, drillMm = DEFAULT_PAD_DRILL_MM2) {
     await assertPcbDocument();
     const diameterMm = Number.isFinite(pad.diameterMm) && pad.diameterMm && pad.diameterMm > 0 ? pad.diameterMm : 3;
@@ -10522,6 +10540,7 @@ var edaEsbuildExportName = (() => {
   }
   async function commitExistingPadRings(params) {
     if (params.customPadPositions) {
+      await assignExistingPadNets([params.startPad, params.endPad].filter((pad) => Boolean(pad)), params.netName);
       return [];
     }
     const pads = [params.startPad, params.endPad].filter((pad) => Boolean(pad));
